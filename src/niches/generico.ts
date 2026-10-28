@@ -10,7 +10,7 @@ import type { NichePack } from "./types";
 // src/admin/i18n.ts.
 export const generico: NichePack = {
   id: "generico",
-  accent: "#f07a3f",
+  accent: "#7c5cff",
   recordSingularKey: "nicho.generico.registroSingular",
   recordPluralKey: "nicho.generico.registroPlural",
   navLabelKey: "nicho.generico.nav",

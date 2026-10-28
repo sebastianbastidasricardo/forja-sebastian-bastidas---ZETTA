@@ -143,61 +143,86 @@ export async function renderOverview(env: Env): Promise<string> {
 
   // --- Markup: actividad + estado del agente -----------------------------------------
   const dow = dowLetters(tr);
+  // Área de actividad (7 días reales). SVG server-rendered con los MISMOS datos
+  // (activityDays); el <script> del body anima el trazo y pinta el tooltip al
+  // pasar el mouse. Cero librerías, cero datos inventados.
+  const actVals = activityDays.map((d) => d.msgs);
+  const actLabels = activityDays.map((d) => esc(d.isToday ? tr("comun.hoy").toUpperCase() : (dow[d.dow] ?? "")));
+  const ac = (() => {
+    const W = 640, H = 170, P = 16, cmax = Math.max(activityMax, 1) * 1.15;
+    const X = (i: number) => P + (i * (W - 2 * P)) / Math.max(actVals.length - 1, 1);
+    const Y = (v: number) => H - 26 - (v / cmax) * (H - 44);
+    const line = actVals.map((v, i) => `${i ? "L" : "M"}${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join(" ");
+    const area = `${line} L${X(actVals.length - 1).toFixed(1)} ${H - 26} L${P} ${H - 26} Z`;
+    let grid = "";
+    for (let g = 0; g < 4; g++) {
+      const gy = 14 + (g * (H - 40)) / 3;
+      grid += `<line x1="${P}" y1="${gy.toFixed(1)}" x2="${W - P}" y2="${gy.toFixed(1)}" stroke="var(--line)" stroke-width="1" stroke-dasharray="3 6"/>`;
+    }
+    const dots = actVals
+      .map((v, i) => {
+        const last = i === actVals.length - 1;
+        return `<circle class="ov-pt" data-v="${v}" data-l="${actLabels[i]}" cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="11" fill="transparent"/>${last ? `<circle cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="4" fill="var(--accent-2)" stroke="var(--bg)" stroke-width="2"/>` : ""}`;
+      })
+      .join("");
+    return { W, H, line, area, grid, dots };
+  })();
   const activityChart = `
-    <div class="card bg-panel border border-line p-[18px]" style="animation-delay:.22s">
-      <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2 mb-0.5">
-        <i data-lucide="bar-chart-3" width="16" height="16" class="text-accent"></i>
-        ${esc(tr("overview.actividad7Dias"))}
+    <div class="card bg-panel border border-line" style="animation-delay:.22s;padding:18px">
+      <div class="flex items-center justify-between mb-1.5">
+        <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2">
+          <i data-lucide="trending-up" width="16" height="16" class="text-accent2"></i>
+          ${esc(tr("overview.actividad7Dias"))}
+        </div>
+        <span class="text-[11px] text-dim">${esc(tr("overview.mensajesPorDia"))}</span>
       </div>
-      <div class="text-[11px] text-dim mb-1">${esc(tr("overview.mensajesPorDia"))}</div>
-      <div class="flex items-end gap-3" style="height:150px;padding-top:16px">
-        ${activityDays
-          .map((d) => {
-            const pct = d.msgs === 0 ? 3 : Math.max(8, Math.round((d.msgs / activityMax) * 90));
-            const label = esc(d.isToday ? tr("comun.hoy").toUpperCase() : dow[d.dow] ?? "");
-            const barColor = d.isToday ? "var(--accent)" : "var(--linelit)";
-            const numClass = d.isToday ? "text-accent font-semibold" : "text-muted";
-            const labelClass = d.isToday ? "text-accent font-semibold" : "text-dim";
-            return `
-            <div class="bargrp flex-1 flex flex-col items-center gap-2" style="height:100%;justify-content:flex-end">
-              <div class="text-[10px] ${numClass}">${d.msgs}</div>
-              <div class="bar" style="width:100%;height:${pct}%;background:${barColor}"></div>
-              <div class="text-[10px] ${labelClass}">${label}</div>
-            </div>`;
-          })
-          .join("")}
+      <div class="ov-chartwrap" style="position:relative">
+        <svg class="ov-chart" viewBox="0 0 ${ac.W} ${ac.H}" preserveAspectRatio="none" style="width:100%;height:170px;display:block;overflow:visible">
+          <defs><linearGradient id="ovArea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".30"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>
+          ${ac.grid}
+          <path d="${ac.area}" fill="url(#ovArea)"/>
+          <path class="ov-line" d="${ac.line}" fill="none" stroke="var(--accent-2)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          ${ac.dots}
+        </svg>
+        <div class="ov-tip"></div>
+      </div>
+      <div class="flex justify-between mt-2 text-[10.5px]">
+        ${actLabels.map((l, i) => `<span class="${i === actLabels.length - 1 ? "text-accent2 font-semibold" : "text-dim"}">${l}</span>`).join("")}
       </div>
     </div>`;
 
+  // Donut de "resueltas sin humano" (dato real resolvedPct7d; null = sin datos).
+  const DC = 213.6; // circunferencia de r=34
+  const donutTo = resolvedPct7d === null ? DC : (DC * (1 - resolvedPct7d / 100)).toFixed(1);
   const agentStatus = `
-    <div class="card bg-panel border border-line p-[18px] flex flex-col" style="animation-delay:.26s">
-      <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2 mb-3.5">
-        <i data-lucide="activity" width="16" height="16" class="text-accent"></i>
+    <div class="card bg-panel border border-line flex flex-col" style="animation-delay:.26s;padding:18px">
+      <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2 mb-3">
+        <i data-lucide="activity" width="16" height="16" class="text-accent2"></i>
         ${esc(tr("overview.estadoDelAgente"))}
       </div>
-      <div class="flex flex-col gap-[11px] text-[12.5px]">
-        <div class="flex items-center justify-between">
-          <span class="text-muted">${esc(tr("overview.modeloActivo"))}</span>
-          <span class="font-semibold font-mono text-[11.5px]">${esc(agentModelLabel(env, agentCfg))}</span>
-        </div>
-        <div style="height:1px;background:var(--line)"></div>
-        <div class="flex items-center justify-between">
-          <span class="text-muted">${esc(tr("overview.toolsActivas"))}</span>
-          <span class="font-semibold">${agentCfg.enabledToolNames.length} <span class="text-dim font-normal">${esc(tr("overview.deTotal"))} ${toolNames.length}</span></span>
-        </div>
-        <div style="height:1px;background:var(--line)"></div>
-        <div class="flex items-center justify-between">
-          <span class="text-muted">${esc(tr("overview.docsConocimiento"))}</span>
-          <span class="font-semibold">${totalKbDocs} <span class="text-dim font-normal">(${FIXTURE_CHUNKS.length} ${esc(tr("overview.precargados"))})</span></span>
-        </div>
-        <div style="height:1px;background:var(--line)"></div>
-        <div class="flex items-center justify-between">
-          <span class="text-muted">${esc(tr("overview.resueltasSinHumano"))}</span>
-          <span class="font-semibold ${resolvedPct7d === null ? "text-dim" : "text-ok"}">${resolvedPct7d === null ? "—" : `${resolvedPct7d}%`}</span>
-        </div>
+      <div class="flex items-center gap-4 mb-1">
+        <svg width="84" height="84" viewBox="0 0 84 84" style="flex:none">
+          <circle cx="42" cy="42" r="34" fill="none" stroke="var(--panel2)" stroke-width="10"/>
+          <circle class="ov-donut" cx="42" cy="42" r="34" fill="none" stroke="var(--ok)" stroke-width="10" stroke-linecap="round"
+            transform="rotate(-90 42 42)" stroke-dasharray="${DC}" stroke-dashoffset="${DC}" data-to="${donutTo}"/>
+          <text x="42" y="47" text-anchor="middle" fill="var(--cream)" font-family="'Space Grotesk'" font-size="19" font-weight="700">${resolvedPct7d === null ? "—" : `${resolvedPct7d}%`}</text>
+        </svg>
+        <div class="text-[12px] text-muted" style="line-height:1.5">${esc(tr("overview.resueltasSinHumano"))}</div>
+      </div>
+      <div class="flex items-center justify-between" style="padding:11px 0;border-top:1px solid var(--line);font-size:12.5px">
+        <span class="text-muted">${esc(tr("overview.modeloActivo"))}</span>
+        <span class="font-mono text-[11.5px] text-accent2" style="background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:2px 8px">${esc(agentModelLabel(env, agentCfg))}</span>
+      </div>
+      <div class="flex items-center justify-between" style="padding:11px 0;border-top:1px solid var(--line);font-size:12.5px">
+        <span class="text-muted">${esc(tr("overview.toolsActivas"))}</span>
+        <span class="font-semibold">${agentCfg.enabledToolNames.length} <span class="text-dim font-normal">${esc(tr("overview.deTotal"))} ${toolNames.length}</span></span>
+      </div>
+      <div class="flex items-center justify-between" style="padding:11px 0;border-top:1px solid var(--line);font-size:12.5px">
+        <span class="text-muted">${esc(tr("overview.docsConocimiento"))}</span>
+        <span class="font-semibold">${totalKbDocs} <span class="text-dim font-normal">(${FIXTURE_CHUNKS.length} ${esc(tr("overview.precargados"))})</span></span>
       </div>
       <a href="/admin/agente" class="bigbtn font-display font-bold text-[12.5px] cursor-pointer flex items-center justify-center gap-2"
-         style="background:var(--accent);color:#1a1206;border:1px solid var(--accent);box-shadow:4px 4px 0 var(--linelit);padding:13px;margin-top:18px">
+         style="background:linear-gradient(135deg,var(--accent),#6b78ff);color:#fff;border:1px solid transparent;padding:12px;margin-top:16px">
         <i data-lucide="settings-2" width="16" height="16"></i> ${esc(tr("overview.ajustarAgente"))}
       </a>
     </div>`;
@@ -210,33 +235,33 @@ export async function renderOverview(env: Env): Promise<string> {
         const name = esc(label);
         const initials = initialsOf(label);
         const preview = esc((c.last_msg ?? "").replace(/\s+/g, " ").slice(0, 60)) || "—";
-        const chanColor = c.channel === "twilio" || c.channel === "whatsapp" ? "var(--info)" : "var(--accent-2)";
+        const chanColor = c.channel === "twilio" || c.channel === "whatsapp" ? "var(--ok)" : "var(--accent-2)";
         return `
-        <a href="/admin/conversations?c=${encodeURIComponent(c.id)}" class="convrow flex items-center gap-3" style="padding:12px 18px;border-top:1px solid var(--line);cursor:pointer">
-          <div class="flex items-center justify-center flex-none" style="width:36px;height:36px;background:var(--raise);border:1px solid var(--linelit);font-size:12px;font-weight:700;color:var(--accent)">${initials}</div>
+        <a href="/admin/conversations?c=${encodeURIComponent(c.id)}" class="convrow flex items-center gap-3" style="padding:11px 10px;border-radius:12px;cursor:pointer">
+          <div class="flex items-center justify-center flex-none" style="width:38px;height:38px;border-radius:11px;background:linear-gradient(135deg,${chanColor},${chanColor}88);font-size:12.5px;font-weight:700;color:#fff;font-family:'Space Grotesk'">${initials}</div>
           <div class="flex-1" style="min-width:0">
             <div class="flex items-center gap-2">
               <span class="text-[13px] font-semibold text-cream">${name}</span>
-              <span style="font-size:9px;letter-spacing:.05em;color:${chanColor};border:1px solid ${chanColor};padding:0 5px">${esc(channelLabel(c.channel))}</span>
+              <span style="font-size:9px;letter-spacing:.03em;color:${chanColor};border:1px solid ${chanColor};border-radius:5px;padding:0 6px">${esc(channelLabel(c.channel))}</span>
             </div>
             <div class="text-[12px] text-muted mt-0.5" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${preview}</div>
           </div>
           <div class="text-[10px] text-dim flex-none">${esc(ago(c.last_message_at, tr))}</div>
-          <i data-lucide="chevron-right" width="16" height="16" class="arr flex-none" style="color:var(--accent);opacity:0;transform:translateX(-4px);transition:all .15s ease"></i>
+          <i data-lucide="chevron-right" width="16" height="16" class="arr flex-none" style="color:var(--accent2);opacity:0;transform:translateX(-4px);transition:all .15s ease"></i>
         </a>`;
       })
       .join("") || `<div class="text-center text-[12.5px] text-dim" style="padding:32px 16px">${esc(tr("overview.sinConversaciones"))}</div>`;
 
   const recentConversations = `
-    <div class="card bg-panel border border-line" style="animation-delay:.3s">
-      <div class="flex items-center justify-between" style="padding:16px 18px 12px">
+    <div class="card bg-panel border border-line" style="animation-delay:.3s;padding:8px">
+      <div class="flex items-center justify-between" style="padding:11px 10px 8px">
         <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2">
-          <i data-lucide="messages-square" width="16" height="16" class="text-accent"></i>
+          <i data-lucide="messages-square" width="16" height="16" class="text-accent2"></i>
           ${esc(tr("overview.conversacionesRecientes"))}
         </div>
-        <a href="/admin/conversations" class="flex items-center gap-1 text-[11.5px]">${esc(tr("comun.verTodas"))} <i data-lucide="arrow-right" width="13" height="13"></i></a>
+        <a href="/admin/conversations" class="flex items-center gap-1 text-[11.5px] text-accent2">${esc(tr("comun.verTodas"))} <i data-lucide="arrow-right" width="13" height="13"></i></a>
       </div>
-      <div>${convRows}</div>
+      <div class="flex flex-col" style="gap:2px">${convRows}</div>
     </div>`;
 
   const suggestionItems =
@@ -246,7 +271,7 @@ export async function renderOverview(env: Env): Promise<string> {
           .slice(0, 2)
           .map(
             (s) =>
-              `<div class="text-[12.5px] text-cream mb-2" style="border:1px solid var(--linelit);background:var(--panel);padding:10px 12px;line-height:1.45">${esc(s.title)}</div>`,
+              `<div class="text-[12.5px] text-cream mb-2 flex gap-2.5" style="border:1px solid var(--linelit);border-radius:11px;background:var(--panel);padding:11px 13px;line-height:1.45"><i data-lucide="lightbulb" width="15" height="15" style="color:var(--accent-2);flex:none;margin-top:1px"></i><span>${esc(s.title)}</span></div>`,
           )
           .join("");
 
@@ -266,7 +291,7 @@ export async function renderOverview(env: Env): Promise<string> {
         )}
       </div>
       ${suggestionItems}
-      <a href="/admin/mejoras" class="flex items-center gap-1 text-[11.5px] mt-2.5">${esc(tr("comun.verTodas"))} <i data-lucide="arrow-right" width="13" height="13"></i></a>
+      <a href="/admin/mejoras" class="flex items-center gap-1 text-[11.5px] mt-2.5 text-accent2">${esc(tr("comun.verTodas"))} <i data-lucide="arrow-right" width="13" height="13"></i></a>
     </div>`;
 
   const gettingStartedStep = (n: number, icon: string, href: string, title: string, desc: string): string => `
@@ -299,79 +324,73 @@ export async function renderOverview(env: Env): Promise<string> {
     </section>`
     : "";
 
+  // Sparkline de los mensajes (7 días reales, mismos datos que el área grande).
+  const msgSpark = (() => {
+    const w = 120, h = 30, p = 3;
+    const mx = Math.max(...actVals, 1), mn = Math.min(...actVals, 0), rng = (mx - mn) || 1;
+    const pts = actVals.map((v, i) => [p + (i * (w - 2 * p)) / Math.max(actVals.length - 1, 1), h - p - ((v - mn) / rng) * (h - 2 * p)]);
+    const d = pts.map((pt, i) => `${i ? "L" : "M"}${pt[0].toFixed(1)} ${pt[1].toFixed(1)}`).join(" ");
+    const last = pts[pts.length - 1];
+    return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="width:100%;height:30px;display:block;margin-top:12px"><defs><linearGradient id="ovSpark" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent-2)" stop-opacity=".3"/><stop offset="1" stop-color="var(--accent-2)" stop-opacity="0"/></linearGradient></defs><path d="${d} L${last[0].toFixed(1)} ${h} L${p} ${h} Z" fill="url(#ovSpark)"/><path d="${d}" fill="none" stroke="var(--accent-2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  })();
+
+  const kpiCard = (icon: string, bg: string, color: string, label: string, valueHtml: string, sub: string, extra = "", delay = ".02s"): string => `
+    <div class="card bg-panel border border-line lift" style="animation-delay:${delay};padding:16px 17px">
+      <div class="flex items-center gap-2 text-muted" style="font-size:12px;font-weight:500">
+        <span style="width:30px;height:30px;border-radius:9px;display:grid;place-items:center;background:${bg};color:${color};flex:none"><i data-lucide="${icon}" width="16" height="16"></i></span>
+        ${label}
+      </div>
+      <div class="font-display font-bold" style="font-size:32px;line-height:1;margin-top:13px">${valueHtml}</div>
+      <div class="text-[11px] text-dim mt-2">${sub}</div>
+      ${extra}
+    </div>`;
+
+  const pill = (ok: boolean, text: string, href?: string): string => {
+    const col = ok ? "var(--ok)" : "var(--bad)";
+    const inner = `<i data-lucide="${ok ? "check" : "alert-triangle"}" width="13" height="13"></i> ${text}`;
+    const style = `display:inline-flex;align-items:center;gap:7px;font-size:11.5px;font-weight:600;color:${col};border:1px solid ${ok ? "rgba(45,212,143,.4)" : "rgba(240,72,106,.4)"};background:${ok ? "rgba(45,212,143,.08)" : "rgba(240,72,106,.08)"};border-radius:999px;padding:6px 12px;text-decoration:none`;
+    return href ? `<a href="${href}" style="${style}">${inner}</a>` : `<span style="${style}">${inner}</span>`;
+  };
+
   const body = `
     <div class="flex flex-col gap-[22px]">
+      <style>
+        .card.lift{transition:transform .16s ease,border-color .16s ease}
+        .card.lift:hover{transform:translateY(-3px);border-color:var(--linelit)}
+        .ov-tip{position:absolute;opacity:0;pointer-events:none;transform:translate(-50%,-120%);background:#0c1326;border:1px solid var(--linelit);border-radius:9px;padding:5px 9px;font-size:11.5px;white-space:nowrap;transition:opacity .12s;z-index:5}
+        .ov-tip b{font-family:'Space Grotesk';font-size:13px;color:var(--cream)}
+        .ov-pt{cursor:pointer}
+      </style>
       ${gettingStarted}
       <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-[14px]">
-        <div class="card bg-panel border border-line p-4 relative overflow-hidden" style="animation-delay:.02s">
-          <div class="absolute top-3 right-3 text-[9.5px] tracking-[.2em] text-dim uppercase">01</div>
-          <div class="flex items-center gap-2 text-muted">
-            <i data-lucide="message-circle" width="15" height="15"></i>
-            <span class="text-[11px] tracking-[.05em]">${esc(tr("overview.mensajesHoy"))}</span>
-          </div>
-          <div class="glow font-display font-bold text-[38px] leading-none mt-3">${todayMsgs}</div>
-          <div class="text-[11px] text-dim mt-2">${esc(tr("overview.ultimas24h"))}</div>
-        </div>
-
-        <div class="card bg-panel border border-line p-4 relative overflow-hidden" style="animation-delay:.06s">
-          <div class="absolute top-3 right-3 text-[9.5px] tracking-[.2em] text-dim uppercase">02</div>
-          <div class="flex items-center gap-2 text-muted">
-            <i data-lucide="users" width="15" height="15"></i>
-            <span class="text-[11px] tracking-[.05em]">${esc(tr("overview.clientesUnicos"))}</span>
-          </div>
-          <div class="glow font-display font-bold text-[38px] leading-none mt-3">${todayConvs}</div>
-          <div class="text-[11px] text-dim mt-2">${esc(tr("overview.conversacionesDistintasHoy"))}</div>
-        </div>
-
-        <div class="card bg-panel border border-line p-4 relative overflow-hidden" style="animation-delay:.1s">
-          <div class="absolute top-3 right-3 text-[9.5px] tracking-[.2em] text-dim uppercase">03</div>
-          <div class="flex items-center gap-2 text-muted">
-            <i data-lucide="${niche.navIcon}" width="15" height="15"></i>
-            <span class="text-[11px] tracking-[.05em]">${esc(tr(niche.kpiLabelKey).toUpperCase())}</span>
-          </div>
-          <div class="glow font-display font-bold text-[38px] leading-none mt-3 text-accent">${todayLeads}</div>
-          <div class="text-[11px] text-dim mt-2">${esc(tr("overview.nuevosHoy"))}</div>
-        </div>
-
-        <div class="card bg-panel border border-line p-4 relative overflow-hidden" style="animation-delay:.14s">
-          <div class="absolute top-3 right-3 text-[9.5px] tracking-[.2em] text-dim uppercase">04</div>
-          <div class="flex items-center gap-2 text-muted">
-            <i data-lucide="coins" width="15" height="15"></i>
-            <span class="text-[11px] tracking-[.05em]">${esc(tr("overview.costoDelMes"))}</span>
-          </div>
-          <div class="glow font-display font-bold text-[38px] leading-none mt-3">$${totalCost.toFixed(2)}</div>
-          <div class="text-[11px] text-dim mt-2">${esc(tr("overview.costoPie").replace("{n}", String(monthMsgs)))}</div>
-        </div>
+        ${kpiCard("message-circle", "rgba(74,134,232,.16)", "#6ea4f7", esc(tr("overview.mensajesHoy")), `<span data-countup="${todayMsgs}">${todayMsgs}</span>`, esc(tr("overview.ultimas24h")), msgSpark, ".02s")}
+        ${kpiCard("users", "rgba(157,134,255,.16)", "#b3a0ff", esc(tr("overview.clientesUnicos")), `<span data-countup="${todayConvs}">${todayConvs}</span>`, esc(tr("overview.conversacionesDistintasHoy")), "", ".06s")}
+        ${kpiCard(niche.navIcon, "rgba(45,212,143,.14)", "var(--ok)", esc(tr(niche.kpiLabelKey).toUpperCase()), `<span class="text-ok" data-countup="${todayLeads}">${todayLeads}</span>`, esc(tr("overview.nuevosHoy")), "", ".1s")}
+        ${kpiCard("coins", "rgba(251,191,36,.14)", "#fbbf24", esc(tr("overview.costoDelMes")), `<span style="font-size:20px;color:var(--muted)">$</span>${totalCost.toFixed(2)}`, esc(tr("overview.costoPie").replace("{n}", String(monthMsgs))), "", ".14s")}
       </section>
 
-      <section class="card bg-panel border border-line p-[18px]" style="animation-delay:.18s">
+      <section class="card bg-panel border border-line" style="animation-delay:.18s;padding:16px 18px">
         <div class="flex items-center justify-between">
           <div class="font-display font-semibold text-[15px] text-cream flex items-center gap-2">
-            <i data-lucide="activity" width="16" height="16" class="text-accent"></i>
+            <i data-lucide="heart-pulse" width="16" height="16" class="text-accent2"></i>
             ${esc(tr("overview.saludDelBot"))}
           </div>
-          <a href="/admin/tickets" class="flex items-center gap-1 text-[11.5px]">
+          <a href="/admin/tickets" class="flex items-center gap-1 text-[11.5px] text-accent2">
             ${esc(tr("overview.verTickets"))} <i data-lucide="arrow-right" width="13" height="13"></i>
           </a>
         </div>
-        <div class="mt-3" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          ${
-            openTickets > 0
-              ? `<span style="font-size:9px;color:var(--bad);border:1px solid var(--bad);padding:1px 6px">⚠ ${esc(tr("overview.ticketsAbiertos").replace("{n}", String(openTickets)))}</span>`
-              : `<span style="font-size:9px;color:var(--ok);border:1px solid var(--ok);padding:1px 6px">✓ ${esc(tr("overview.ticketsAbiertos").replace("{n}", "0"))}</span>`
-          }
+        <div class="mt-3" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+          ${pill(openTickets === 0, esc(tr("overview.ticketsAbiertos").replace("{n}", String(openTickets))))}
           ${(() => {
-            // Cuando el bot escala a humano, ¿alguien se entera? Antes esto
-            // fallaba en silencio; ahora se ve aquí en rojo si falta configurar.
+            // Cuando el bot escala a humano, ¿alguien se entera? Si falta configurar, sale en rojo.
             const notify = handoffNotifyStatus(env);
             return notify.ok
-              ? `<span style="font-size:9px;color:var(--ok);border:1px solid var(--ok);padding:1px 6px">✓ ${esc(tr("overview.handoffAvisa").replace("{n}", notify.channels.join(" + ")))}</span>`
-              : `<span style="font-size:9px;color:var(--bad);border:1px solid var(--bad);padding:1px 6px">⚠ ${esc(tr("overview.handoffSinAviso"))}</span>`;
+              ? pill(true, esc(tr("overview.handoffAvisa").replace("{n}", notify.channels.join(" + "))))
+              : pill(false, esc(tr("overview.handoffSinAviso")));
           })()}
           ${(() => {
             const conn = connectionsSummary(env);
-            const ok = conn.connected > 0;
-            return `<a href="/admin/conexiones" style="font-size:9px;color:${ok ? "var(--ok)" : "var(--bad)"};border:1px solid ${ok ? "var(--ok)" : "var(--bad)"};padding:1px 6px;text-decoration:none">${ok ? "✓" : "⚠"} ${esc(tr("overview.canalesConectados").replace("{n}", `${conn.connected}/${conn.total}`))}</a>`;
+            return pill(conn.connected > 0, esc(tr("overview.canalesConectados").replace("{n}", `${conn.connected}/${conn.total}`)), "/admin/conexiones");
           })()}
         </div>
       </section>
@@ -385,7 +404,45 @@ export async function renderOverview(env: Env): Promise<string> {
         ${recentConversations}
         ${suggestedImprovements}
       </section>
-    </div>`;
+    </div>
+    <script>
+    (function(){
+      var reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+      // números que cuentan hacia su valor REAL (el texto final = dato de la base)
+      document.querySelectorAll('[data-countup]').forEach(function(el){
+        var to = parseFloat(el.getAttribute('data-countup')) || 0;
+        if (reduce || to <= 0) { el.textContent = to.toLocaleString('es'); return; }
+        var dur = 850, t0 = null;
+        function step(ts){ if(!t0)t0=ts; var p=Math.min((ts-t0)/dur,1); var e=1-Math.pow(1-p,3);
+          el.textContent = Math.round(to*e).toLocaleString('es'); if(p<1) requestAnimationFrame(step); }
+        requestAnimationFrame(step);
+      });
+      // dónut de resueltas
+      var dn = document.querySelector('.ov-donut');
+      if (dn) { var dto = parseFloat(dn.getAttribute('data-to'));
+        if (reduce) { dn.style.strokeDashoffset = dto; }
+        else { requestAnimationFrame(function(){ requestAnimationFrame(function(){
+          dn.style.transition='stroke-dashoffset 1.1s cubic-bezier(.16,1,.3,1)'; dn.style.strokeDashoffset=dto; }); }); } }
+      // trazo del área
+      var ln = document.querySelector('.ov-line');
+      if (ln && !reduce && ln.getTotalLength) { var L = ln.getTotalLength();
+        ln.style.strokeDasharray = L; ln.style.strokeDashoffset = L;
+        ln.getBoundingClientRect(); ln.style.transition='stroke-dashoffset 1s ease'; ln.style.strokeDashoffset = 0; }
+      // tooltip de la gráfica
+      var wrap = document.querySelector('.ov-chartwrap');
+      if (wrap) { var svg = wrap.querySelector('.ov-chart'), tip = wrap.querySelector('.ov-tip');
+        wrap.querySelectorAll('.ov-pt').forEach(function(c){
+          c.addEventListener('mouseenter', function(){
+            var cr = svg.getBoundingClientRect(), wr = wrap.getBoundingClientRect(), vb = svg.viewBox.baseVal;
+            tip.style.left = ((+c.getAttribute('cx')/vb.width)*cr.width + (cr.left-wr.left)) + 'px';
+            tip.style.top  = ((+c.getAttribute('cy')/vb.height)*cr.height + (cr.top-wr.top)) + 'px';
+            tip.innerHTML = '<b>' + c.getAttribute('data-v') + '</b> · ' + c.getAttribute('data-l');
+            tip.style.opacity = 1;
+          });
+          c.addEventListener('mouseleave', function(){ tip.style.opacity = 0; });
+        }); }
+    })();
+    </script>`;
 
   return layout({ title: esc(tr("nav.overview")), activeTab: "overview", body, env });
 }
