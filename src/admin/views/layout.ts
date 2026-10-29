@@ -82,7 +82,7 @@ const NAV: Section[] = [
 const HEAD_ASSETS = `
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <script src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -90,21 +90,21 @@ const HEAD_ASSETS = `
       theme: {
         extend: {
           colors: {
-            bg: "#0a1020",
-            panel: "#121c33",
-            panel2: "#182340",
-            raise: "#1f2c4d",
-            line: "#26324f",
-            linelit: "#36456b",
+            bg: "#141009",
+            panel: "#1d1710",
+            panel2: "#241c13",
+            raise: "#2b2116",
+            line: "#352a1d",
+            linelit: "#4c3a26",
             accent: { DEFAULT: "var(--accent)", soft: "var(--accent-soft)" },
             accent2: "var(--accent-2)",
-            cream: "#e9eefb",
-            muted: "#93a1c4",
-            dim: "#64729a",
-            ok: "#2dd48f",
-            info: "#4a86e8",
-            bad: "#f0486a",
-            violet: "#9b6bf2",
+            cream: "#efe7da",
+            muted: "#a1907b",
+            dim: "#726555",
+            ok: "#7fb77e",
+            info: "#7aa2d6",
+            bad: "#d97a6a",
+            violet: "#b99bd6",
           },
           fontFamily: {
             display: ["'Space Grotesk'", "ui-sans-serif", "system-ui", "sans-serif"],
@@ -123,22 +123,17 @@ const HEAD_ASSETS = `
 const GLOBAL_STYLE = `
 <style>
   :root{
-    --bg:#0a1020; --panel:#121c33; --panel2:#182340; --raise:#1f2c4d;
-    --line:#26324f; --linelit:#36456b;
-    --accent:#7c5cff; --accent-2:#9d86ff; --accent-soft:rgba(124,92,255,.16);
-    --cream:#e9eefb; --fg:#e9eefb; --muted:#93a1c4; --dim:#64729a;
-    --ok:#2dd48f; --info:#4a86e8; --bad:#f0486a; --violet:#9b6bf2;
+    --bg:#141009; --panel:#1d1710; --panel2:#241c13; --raise:#2b2116;
+    --line:#352a1d; --linelit:#4c3a26;
+    --accent:#f07a3f; --accent-2:#f5a623; --accent-soft:rgba(240,122,63,.14);
+    --cream:#efe7da; --muted:#a1907b; --dim:#726555;
+    --ok:#7fb77e; --info:#7aa2d6; --bad:#d97a6a; --violet:#b99bd6;
     /* legacy aliases kept so mockup-derived snippets keep working */
-    --border:#26324f; --border-lit:#36456b; --green:#2dd48f; --blue:#4a86e8; --red:#f0486a;
-    --radius:14px; --radius-sm:10px;
+    --border:#352a1d; --border-lit:#4c3a26; --green:#7fb77e; --blue:#7aa2d6; --red:#d97a6a;
   }
   *{box-sizing:border-box}
-  html,body{margin:0;padding:0;background:
-      radial-gradient(1100px 520px at 82% -10%,rgba(124,92,255,.10),transparent 60%),
-      radial-gradient(900px 440px at 2% 0%,rgba(45,212,143,.05),transparent 55%),
-      var(--bg);
-    color:var(--cream);background-attachment:fixed;
-    font-family:'Inter',ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--cream);
+    font-family:'JetBrains Mono',ui-monospace,monospace;-webkit-font-smoothing:antialiased}
   a{color:var(--accent);text-decoration:none}
   a:hover{color:var(--accent-2)}
   ::-webkit-scrollbar{width:10px;height:10px}
@@ -159,19 +154,10 @@ const GLOBAL_STYLE = `
   @keyframes toastIn{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
   @keyframes toastOut{to{opacity:0;transform:translateY(8px);visibility:hidden}}
 
-  /* scanline overlay retired in the navy skin */
-  .scanlines::after{content:none}
-
-  /* ---- modern navy skin: soft radius + shadows over the old brutalist look ---- */
-  .card,.bigbtn,.ghostbtn,.chip,.cfgcard,.tkcard,.node,.node-card,.modal-card,.toast,.live-pill,.subtab{border-radius:var(--radius)}
-  input,textarea,select,button{border-radius:var(--radius-sm)}
-  .card{box-shadow:0 1px 2px rgba(0,0,0,.4),0 12px 30px -18px rgba(0,0,0,.65)}
-  .bigbtn{transition:transform .14s ease,box-shadow .14s ease,filter .14s ease}
-  .bigbtn:hover{transform:translateY(-1px);box-shadow:0 12px 24px -12px var(--accent);filter:brightness(1.06)}
-  .bigbtn:active{transform:translateY(0);box-shadow:0 5px 14px -8px var(--accent)}
-  .node:hover,.node-card:hover,.tkcard:hover{box-shadow:0 12px 26px -16px rgba(0,0,0,.6)}
-  .glow{text-shadow:none}
-  .navlink{border-radius:10px}
+  /* scanline overlay (applied to <body>) */
+  .scanlines::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:200;
+    background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0,rgba(0,0,0,0) 2px,rgba(0,0,0,.12) 3px,rgba(0,0,0,0) 4px);
+    opacity:.5;mix-blend-mode:multiply}
 
   /* sidebar nav */
   .navlink:hover{background:var(--panel2);color:var(--cream)}
@@ -280,9 +266,9 @@ function navItem(item: ItemResuelto, active: boolean): string {
   const base =
     "display:flex;align-items:center;gap:11px;padding:9px 10px;font-size:13px;";
   const style = active
-    ? base + "color:var(--cream);background:var(--accent-soft);font-weight:600"
-    : base + "color:var(--muted)";
-  const iconColor = active ? "var(--accent-2)" : "var(--dim)";
+    ? base + "color:var(--cream);background:var(--accent-soft);border-left:2px solid var(--accent);font-weight:600"
+    : base + "color:var(--muted);border-left:2px solid transparent";
+  const iconColor = active ? "var(--accent)" : "var(--dim)";
   return `<a href="${item.href}" class="navlink" style="${style}">
     <i data-lucide="${item.icon}" width="17" height="17" style="color:${iconColor}"></i> ${item.label}
   </a>`;
@@ -399,8 +385,8 @@ function sidebar(activeTab: string, pro: boolean, niche: NichePack | null, t: (k
   return `<aside class="sb">
     <div class="sb-brand" style="padding:20px 18px 16px;border-bottom:1px solid var(--line)">
       <div style="display:flex;align-items:center;gap:10px">
-        ${env && resolveBranding(env).logoUrl ? "" : `<div style="width:36px;height:36px;flex:none;border-radius:11px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,var(--accent),#5b8bff);box-shadow:0 8px 18px -8px var(--accent)">
-          <i data-lucide="bot" width="19" height="19" style="color:#fff"></i>
+        ${env && resolveBranding(env).logoUrl ? "" : `<div style="width:34px;height:34px;flex:none;border:1.5px solid var(--accent);display:flex;align-items:center;justify-content:center;background:var(--accent-soft);box-shadow:3px 3px 0 var(--linelit)">
+          <i data-lucide="terminal" width="18" height="18" style="color:var(--accent)"></i>
         </div>`}
         <div style="line-height:1.05">
           ${env ? brandMark(env) : `<div style="font-family:'Space Grotesk';font-weight:700;font-size:15px;letter-spacing:-.02em">Horizontes<span style="color:var(--accent)">AgentOS</span></div>`}
@@ -429,7 +415,7 @@ function sidebar(activeTab: string, pro: boolean, niche: NichePack | null, t: (k
 // pisan las del GLOBAL_STYLE. Con las clases Tailwind apuntando a var(--accent),
 // TODO el panel se tiñe con el color del nicho sin tocar cada vista.
 function accentStyle(hex: string): string {
-  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : "#7c5cff";
+  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : "#f07a3f";
   const r = parseInt(clean.slice(1, 3), 16);
   const g = parseInt(clean.slice(3, 5), 16);
   const b = parseInt(clean.slice(5, 7), 16);
@@ -457,14 +443,14 @@ export function layout(opts: { title: string; activeTab: string; body: string; e
   <title>${opts.title}</title>
   ${HEAD_ASSETS}${opts.env ? brandingHead(opts.env) : ""}
   ${GLOBAL_STYLE}
-  ${accentStyle(niche?.accent ?? "#7c5cff")}
+  ${accentStyle(niche?.accent ?? "#f07a3f")}
   ${opts.env ? brandingStyle(opts.env) : ""}
 </head>
 <body class="scanlines">
   <div class="shell">
     ${sidebar(opts.activeTab, pro, niche, t, opts.env)}
     <div style="display:flex;flex-direction:column;min-width:0">
-      <header style="position:sticky;top:0;z-index:30;background:rgba(10,16,32,.8);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);padding:14px 26px;display:flex;align-items:center;gap:20px">
+      <header style="position:sticky;top:0;z-index:30;background:rgba(20,16,9,.9);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:14px 26px;display:flex;align-items:center;gap:20px">
         <div style="min-width:0">
           <div style="font-size:10px;letter-spacing:.22em;color:var(--dim);text-transform:uppercase">${t(section.labelKey)} / ${item.label}</div>
           <h1 style="font-family:'Space Grotesk';font-weight:700;font-size:22px;margin:2px 0 0;letter-spacing:-.02em">${item.label}</h1>
@@ -491,7 +477,7 @@ export function layout(opts: { title: string; activeTab: string; body: string; e
       opts += '<option value="' + p.url.replace(/"/g,'&quot;') + '">' + p.name.replace(/</g,'&lt;') + '</option>';
     });
     el.innerHTML = '<select onchange="if(this.value.indexOf(\'http\')===0)window.location=this.value" ' +
-      'style="background:rgba(10,16,32,.9);color:var(--fg,#e9eefb);border:1px solid var(--line);border-radius:8px;' +
+      'style="background:rgba(20,16,9,.9);color:var(--fg,#e8e0cf);border:1px solid var(--line);border-radius:8px;' +
       'padding:6px 10px;font-family:\'JetBrains Mono\',monospace;font-size:11px;letter-spacing:.04em;cursor:pointer" ' +
       'title="Cambiar de proyecto">' + opts + '</select>';
   }).catch(function(){});
