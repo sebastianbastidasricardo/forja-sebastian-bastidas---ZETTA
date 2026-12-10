@@ -20,7 +20,19 @@ import {
   verifyYCloudSignature,
   ycloudOwnerTakeover,
   normalizeYCloudEvents,
+  serveYCloudMedia,
 } from "../../src/channels/ycloud";
+
+// Link REAL de YCloud: ya viene firmado por ellos (sig+payload). El proxy lo
+// descarga tal cual con X-API-Key; NO se reconstruye desde el id.
+const YC_IMG_LINK =
+  "https://api.ycloud.com/v2/whatsapp/media/download/IMG1?sig=t%3D1762224357%2Cs%3Ddeadbeef&payload=eyJhIjoxfQ";
+const YC_AUD_LINK =
+  "https://api.ycloud.com/v2/whatsapp/media/download/AUD1?sig=t%3D1762224357%2Cs%3Dcafe&payload=eyJiIjoyfQ";
+
+function b64url(s: string): string {
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 const ORIGIN = "https://bot.example.workers.dev";
 const env = { YCLOUD_WEBHOOK_SECRET: "whsec", YCLOUD_API_KEY: "k", DASHBOARD_BASE_URL: ORIGIN } as any;
@@ -64,9 +76,9 @@ describe("parseYCloudEvents", () => {
     expect(out[0].providerMessageId).toBe("wamid.1");
   });
 
-  it("imagen → imageUrl firmada por el proxy + caption como texto", async () => {
+  it("imagen → imageUrl firmada por el proxy (empaca el link real en u) + caption", async () => {
     const out = await parseYCloudEvents(
-      inbound({ wamid: "wamid.2", from: "5215512345678", type: "image", image: { id: "IMG1", caption: "mira" } }) as any,
+      inbound({ wamid: "wamid.2", from: "5215512345678", type: "image", image: { id: "IMG1", link: YC_IMG_LINK, caption: "mira" } }) as any,
       env,
       ORIGIN,
     );
@@ -74,20 +86,64 @@ describe("parseYCloudEvents", () => {
     expect(out[0].imageUrl).toContain(`${ORIGIN}/webhooks/ycloud/media/IMG1`);
     expect(out[0].imageUrl).toMatch(/[?&]sig=/);
     expect(out[0].imageUrl).toMatch(/[?&]exp=/);
+    // El link COMPLETO de YCloud viaja en `u` (base64url), no se reconstruye del id.
+    expect(out[0].imageUrl).toContain(`u=${b64url(YC_IMG_LINK)}`);
   });
 
   it("audio → audioUrl firmada (Forja transcribe; YCloud no transcribe)", async () => {
     const out = await parseYCloudEvents(
-      inbound({ wamid: "wamid.3", from: "5215512345678", type: "audio", audio: { id: "AUD1" } }) as any,
+      inbound({ wamid: "wamid.3", from: "5215512345678", type: "audio", audio: { id: "AUD1", link: YC_AUD_LINK } }) as any,
       env,
       ORIGIN,
     );
     expect(out[0].text).toBeUndefined();
     expect(out[0].audioUrl).toContain(`${ORIGIN}/webhooks/ycloud/media/AUD1`);
+    expect(out[0].audioUrl).toContain(`u=${b64url(YC_AUD_LINK)}`);
+  });
+
+  it("media SIN link no produce audioUrl/imageUrl (no se puede descargar)", async () => {
+    const out = await parseYCloudEvents(
+      inbound({ wamid: "wamid.4", from: "5215512345678", type: "audio", audio: { id: "AUD1" } }) as any,
+      env,
+      ORIGIN,
+    );
+    expect(out).toHaveLength(0);
   });
 
   it("ignora eventos que no son inbound (echoes/status)", async () => {
     expect(await parseYCloudEvents(echo() as any, env, ORIGIN)).toHaveLength(0);
+  });
+});
+
+describe("serveYCloudMedia (proxy firmado del media entrante)", () => {
+  async function signedU(u: string, exp: number): Promise<string> {
+    return hmacHex("whsec", `${u}.${exp}`);
+  }
+
+  it("rechaza petición sin u/exp/sig → 400", async () => {
+    const r = await serveYCloudMedia("IMG1", null, null, null, env);
+    expect(r.status).toBe(400);
+  });
+
+  it("rechaza firma inválida → 403", async () => {
+    const u = b64url(YC_AUD_LINK);
+    const exp = Date.now() + 60_000;
+    const r = await serveYCloudMedia("AUD1", String(exp), "deadbeef", u, env);
+    expect(r.status).toBe(403);
+  });
+
+  it("rechaza link expirado → 410", async () => {
+    const u = b64url(YC_AUD_LINK);
+    const exp = Date.now() - 1000;
+    const r = await serveYCloudMedia("AUD1", String(exp), await signedU(u, exp), u, env);
+    expect(r.status).toBe(410);
+  });
+
+  it("guard SSRF: firma válida pero destino NO-YCloud → 403", async () => {
+    const u = b64url("https://evil.example.com/steal");
+    const exp = Date.now() + 60_000;
+    const r = await serveYCloudMedia("x", String(exp), await signedU(u, exp), u, env);
+    expect(r.status).toBe(403);
   });
 });
 

@@ -3,9 +3,51 @@ import { z } from "zod";
 import type { Env } from "../env";
 import { Db } from "../db/client";
 import { LeadsRepo } from "../db/leads";
-import { calcomConfigured, calcomTimeZone, resolveEventTypeId, getAvailableSlots, createBooking, cancelBooking } from "../integrations/calcom";
+import { calcomConfigured, calcomTimeZone, resolveEventTypeId, getAvailableSlots, createBooking, cancelBooking, getBooking } from "../integrations/calcom";
 import { leadMetadata } from "../db/leads";
 import { messageOwner } from "./handoffHuman";
+import { ConversationsRepo, type Conversation } from "../db/conversations";
+import { selfOrigin } from "../lib/self-origin";
+
+// Canales de WhatsApp: en ellos el channel_user_id ES el número de teléfono del
+// cliente, así que podemos sacarlo sin preguntárselo. En Instagram/Telegram/etc.
+// el id es un usuario/handle, no un teléfono.
+const CANALES_WA = new Set(["whatsapp", "twilio", "kapso", "ycloud", "manychat"]);
+const ETIQUETA_CANAL: Record<string, string> = {
+  whatsapp: "WhatsApp", twilio: "WhatsApp", kapso: "WhatsApp", ycloud: "WhatsApp",
+  manychat: "ManyChat", instagram: "Instagram", messenger: "Messenger",
+  telegram: "Telegram", zernio: "Zernio", web: "Chat web",
+};
+
+/** Un id de canal → teléfono E.164 (+código país) si parece un número válido. */
+export function telE164Desde(id: string): string | undefined {
+  const limpio = (id || "").replace(/[^\d+]/g, "");
+  const e164 = limpio.startsWith("+") ? limpio : `+${limpio}`;
+  return /^\+\d{8,15}$/.test(e164) ? e164 : undefined;
+}
+
+/**
+ * Datos de contacto que se SACAN de la conversación sin preguntarle al cliente:
+ * en WhatsApp el id es su teléfono; en Instagram/Telegram/etc. su usuario/nombre.
+ * Así el ticket del dueño llega completo aunque al cliente solo le hayamos pedido
+ * nombre y correo.
+ */
+export function datosDelCanal(conv: Conversation | null): {
+  etiqueta: string;
+  telE164?: string;
+  linea?: string; // línea lista para el ticket (canal + teléfono/usuario)
+} {
+  if (!conv) return { etiqueta: "" };
+  const etiqueta = ETIQUETA_CANAL[conv.channel] ?? conv.channel;
+  const nombre = conv.display_name?.trim() || undefined;
+  if (CANALES_WA.has(conv.channel)) {
+    const tel = telE164Desde(conv.channel_user_id);
+    const dato = tel ?? conv.channel_user_id;
+    return { etiqueta, telE164: tel, linea: `${etiqueta}: ${dato}${nombre ? ` (${nombre})` : ""}` };
+  }
+  const identidad = nombre ?? conv.channel_user_id;
+  return { etiqueta, linea: `${etiqueta}: ${identidad}` };
+}
 
 // Tools de los nichos de SERVICIOS POR CITA (barbería, salón, dentista, gimnasio,
 // coach). Método base: agendarCita registra la cita como lead para que el dueño la
@@ -116,6 +158,20 @@ export function agendarCitaTool(env: Env, getConversationId: () => string | null
       const metadata: Record<string, string | number | null> = { servicio, fecha, hora };
       if (profesional) metadata.profesional = profesional;
 
+      // Datos que se extraen SOLOS de la conversación (sin preguntarle al cliente):
+      // su teléfono (si escribe por WhatsApp) o su usuario (Instagram/Telegram…),
+      // más el link a la conversación en el panel. Así el ticket llega completo.
+      const convId = getConversationId();
+      const conv = convId
+        ? await new ConversationsRepo(new Db(env.DB)).getById(convId).catch(() => null)
+        : null;
+      const canal = datosDelCanal(conv);
+      const convLink = convId ? `${await selfOrigin(env)}/admin/conversations?c=${encodeURIComponent(convId)}` : undefined;
+      // Teléfono para Cal.com y el ticket: el que dio el cliente manda; si no dio,
+      // usamos el del canal de WhatsApp (ya viene con + y código de país).
+      const telContacto = contacto || canal.telE164;
+      if (canal.linea) metadata.canal = canal.linea;
+
       // Método adicional: reservar en Cal.com si está conectado y tenemos slot + email.
       let calMessage = "El negocio la confirma.";
       let booked = false;
@@ -136,13 +192,13 @@ export function agendarCitaTool(env: Env, getConversationId: () => string | null
             // Teléfono internacional (E.164): solo lo mandamos al campo de Cal.com
             // si viene bien formateado (+ código de país). Si viene raro, NO lo
             // mandamos (para que NUNCA bloquee la reserva) y lo guardamos en notas.
-            const telLimpio = (contacto || "").replace(/[^\d+]/g, "");
+            const telLimpio = (telContacto || "").replace(/[^\d+]/g, "");
             const telValido = /^\+\d{8,15}$/.test(telLimpio);
             const notasCalcom =
               [
                 notas,
                 redSocial ? `Red social/web: ${redSocial}` : "",
-                !telValido && contacto ? `Tel (revisar formato): ${contacto}` : "",
+                !telValido && telContacto ? `Tel (revisar formato): ${telContacto}` : "",
               ]
                 .filter(Boolean)
                 .join(" · ") || undefined;
@@ -166,35 +222,50 @@ export function agendarCitaTool(env: Env, getConversationId: () => string | null
               // hoy no se puede cancelar mañana (ver cancelarCitaTool).
               if (b.uid) metadata.calBookingUid = b.uid;
               if (b.start ?? slot) metadata.calStart = String(b.start ?? slot);
-              if (b.meetingUrl) metadata.meetingUrl = b.meetingUrl;
+              // Link para el cliente, GARANTIZADO: 1) el de la videollamada si vino
+              // en la reserva; 2) si no, re-consultamos la reserva (Cal Video/Meet
+              // generan el link un instante después del POST); 3) último respaldo:
+              // el link de la reserva en Cal.com (siempre existe con el uid). Así la
+              // PRIMERA confirmación SIEMPRE lleva link y el bot NUNCA re-agenda por
+              // eso (lo que creaba citas duplicadas).
+              let linkCliente = b.meetingUrl;
+              if (!linkCliente && b.uid) {
+                const re = await getBooking(env, b.uid).catch(() => null);
+                linkCliente = (re && re.ok ? re.meetingUrl : undefined) || `https://app.cal.com/booking/${b.uid}`;
+              }
+              if (linkCliente) metadata.meetingUrl = linkCliente;
               if (empresa) metadata.empresa = empresa;
               if (dolorPrincipal) metadata.dolorPrincipal = dolorPrincipal;
               metadata.estado = "Reservada (Cal.com)";
-              calMessage = b.meetingUrl
-                ? `RESERVADO ✅. Responde al cliente copiando el LINK COMPLETO tal cual, por ejemplo: "¡Listo, ${nombre}! Tu reunión quedó para ${fecha} a las ${hora} (hora Colombia). Este es tu link de la reunión: ${b.meetingUrl} — también te llegó al correo. ¡Nos vemos! 🙌". NUNCA confirmes la reunión sin pegar ese link completo.`
-                : "RESERVADO ✅. Confírmale al cliente el día y la hora; el link de la reunión le llegará por correo.";
+              calMessage = linkCliente
+                ? `RESERVADO ✅. Responde al cliente copiando el LINK COMPLETO tal cual, por ejemplo: "¡Listo, ${nombre}! Tu reunión quedó para ${fecha} a las ${hora} (hora Colombia). Este es tu link de la reunión: ${linkCliente} — también te llegó al correo. ¡Nos vemos! 🙌". NUNCA confirmes la reunión sin pegar ese link completo. Y si el cliente LUEGO te pide el link o reconfirma, dáselo con ESTE MISMO link — NUNCA vuelvas a llamar agendarCita para esta cita (crearías una cita duplicada).`
+                : "RESERVADO ✅. Confírmale al cliente el día y la hora; el link de la reunión le llegará por correo. Si luego te pide el link, dile que le llegó al correo — NO vuelvas a llamar agendarCita para esta cita (crearías una cita duplicada).";
               // Aviso al dueño por Telegram/email con los datos del prospecto.
               await messageOwner(env, {
                 heading: "📅 Nueva reunión agendada",
                 body: [
                   `Con: ${nombre}${empresa ? ` · ${empresa}` : ""}`,
                   `${servicio} — ${fecha} ${hora}`,
-                  email ? `Correo: ${email}` : "",
-                  contacto ? `Tel: ${contacto}` : "",
-                  redSocial ? `Red/web: ${redSocial}` : "",
-                  dolorPrincipal ? `Quiere automatizar: ${dolorPrincipal}` : "",
+                  email ? `📧 Correo: ${email}` : "",
+                  // Teléfono/usuario sacados de la conversación (no se le preguntan).
+                  telContacto ? `📱 Tel: ${telContacto}` : "",
+                  canal.linea ? `💬 ${canal.linea}` : "",
+                  redSocial ? `🔗 Red/web: ${redSocial}` : "",
+                  dolorPrincipal ? `🎯 Quiere automatizar: ${dolorPrincipal}` : "",
+                  linkCliente ? `🎥 Reunión: ${linkCliente}` : "",
+                  convLink ? `👀 Ver conversación: ${convLink}` : "",
                 ].filter(Boolean).join("\n"),
-                url: b.meetingUrl,
+                url: linkCliente,
               }).catch((e) => console.error("[agendarCita] messageOwner failed:", e));
             } else {
               // El slot pudo ocuparse; guardamos el lead pero pedimos reintentar.
               metadata.estado = "Por confirmar (falló Cal.com)";
               const leads = new LeadsRepo(new Db(env.DB), env);
               const id = await leads.create({
-                conversationId: getConversationId(),
-                channelUserId: null,
+                conversationId: convId,
+                channelUserId: conv?.channel_user_id ?? null,
                 name: nombre,
-                contact: contacto,
+                contact: telContacto,
                 intent: `Cita · ${servicio} · ${fecha} ${hora}`.slice(0, 300),
                 notes: [profesional ? `Con: ${profesional}` : "", notas ?? "", `Cal.com: ${b.reason}`].filter(Boolean).join(" · ") || undefined,
                 metadata,
@@ -223,10 +294,10 @@ export function agendarCitaTool(env: Env, getConversationId: () => string | null
 
       const leads = new LeadsRepo(new Db(env.DB), env);
       const id = await leads.create({
-        conversationId: getConversationId(),
-        channelUserId: null,
+        conversationId: convId,
+        channelUserId: conv?.channel_user_id ?? null,
         name: nombre,
-        contact: contacto,
+        contact: telContacto,
         intent: `Cita · ${servicio} · ${fecha} ${hora}`.slice(0, 300),
         notes: [profesional ? `Con: ${profesional}` : "", notas ?? ""].filter(Boolean).join(" · ") || undefined,
         metadata,
@@ -234,6 +305,133 @@ export function agendarCitaTool(env: Env, getConversationId: () => string | null
       return { citaId: id, booked, message: `Cita registrada. ${calMessage}` };
     },
   });
+}
+
+// ── Emparejado tolerante de "¿cuál cita?" para cancelar ──────────────────────
+// El cliente (o el modelo) casi nunca repite el texto EXACTO guardado: dice "la
+// del 2 de noviembre a las 10am", "la de Icatronics" o "2026-11-02 10". Antes
+// casábamos con includes() del intent literal y fallaba por cualquier diferencia
+// de formato → el bot volvía a preguntar en bucle. Ahora extraemos SEÑALES (día,
+// mes, hora en 24h y palabras como empresa/nombre) y elegimos sin ambigüedad.
+const MESES_ES: Record<string, number> = {
+  enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6, julio: 7,
+  agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12,
+};
+const STOP_CUAL = new Set([
+  "la", "el", "las", "los", "del", "una", "uno", "esa", "ese", "esta", "este",
+  "que", "quiero", "cancela", "cancelar", "por", "favor", "con", "cita", "citas",
+  "reunion", "llamada", "hora", "horas", "mismo", "misma", "para",
+]);
+
+export function normalizaCual(s: string): string {
+  return (s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "") // quita acentos
+    .replace(/[^a-z0-9: ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface SenalesCita {
+  dias: Set<number>;
+  meses: Set<number>;
+  horas: Set<number>; // minutos desde medianoche (24h)
+  alpha: string[]; // palabras significativas (empresa, nombre, servicio)
+}
+
+export function senalesDe(texto: string): SenalesCita {
+  const t = normalizaCual(texto);
+  const dias = new Set<number>();
+  const meses = new Set<number>();
+  const horas = new Set<number>();
+  // Fecha ISO: 2026-11-02 (o con espacios)
+  for (const m of t.matchAll(/\b(\d{4})[- ](\d{1,2})[- ](\d{1,2})\b/g)) {
+    meses.add(Number(m[2]));
+    dias.add(Number(m[3]));
+  }
+  // Mes por nombre
+  for (const [nombre, num] of Object.entries(MESES_ES)) if (t.includes(nombre)) meses.add(num);
+  // Día: "<n> de ..." (2 de noviembre) y "del/de <n>" (la del 30)
+  for (const m of t.matchAll(/\b(\d{1,2})\s+de\b/g)) {
+    const d = Number(m[1]);
+    if (d >= 1 && d <= 31) dias.add(d);
+  }
+  for (const m of t.matchAll(/\bde[l]?\s+(\d{1,2})\b/g)) {
+    const d = Number(m[1]);
+    if (d >= 1 && d <= 31) dias.add(d);
+  }
+  // Horas: 10am, 10 am, 2:30pm, 14:00, 10:00
+  for (const m of t.matchAll(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm|a\s*m|p\s*m)?\b/g)) {
+    let h = Number(m[1]);
+    const min = m[2] ? Number(m[2]) : 0;
+    const ap = (m[3] || "").replace(/\s/g, "");
+    const tieneAp = ap === "am" || ap === "pm";
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+    // Solo cuenta como hora si trae am/pm, minutos, o es formato 24h (>12).
+    if ((tieneAp || m[2] || h > 12) && h >= 0 && h <= 23) horas.add(h * 60 + min);
+  }
+  // "a las 10" (sin am/pm ni minutos): en contexto de citas, es la hora.
+  for (const m of t.matchAll(/\ba\s+las?\s+(\d{1,2})\b/g)) {
+    const h = Number(m[1]);
+    if (h >= 0 && h <= 23) horas.add(h * 60);
+  }
+  // "y media" → :30 sobre la última hora capturada
+  if (/\by\s+media\b/.test(t) && horas.size) {
+    const arr = [...horas];
+    const last = arr[arr.length - 1];
+    horas.add(last - (last % 60) + 30);
+  }
+  const alpha = t
+    .split(" ")
+    .filter((w) => w.length >= 4 && !STOP_CUAL.has(w) && !/^\d+$/.test(w) && !(w in MESES_ES));
+  return { dias, meses, horas, alpha };
+}
+
+function solapan(a: Set<number>, b: Set<number>): boolean {
+  for (const x of a) if (b.has(x)) return true;
+  return false;
+}
+
+/** Elige la cita que el cliente indicó, tolerando el formato. Descarta las que
+ *  CONTRADICEN lo que dijo (día/hora distintos) para nunca cancelar la que no es.
+ *  Devuelve `ambiguo` solo si de verdad no se puede distinguir. */
+export function eligeCita<T extends { sen: SenalesCita; hayAlpha: string }>(
+  pistaRaw: string,
+  vivas: T[],
+): { objetivo?: T; ambiguo: boolean } {
+  const p = senalesDe(pistaRaw);
+  const tienePista = p.dias.size || p.meses.size || p.horas.size || p.alpha.length;
+  if (!tienePista) return { ambiguo: true };
+
+  const sobrevivientes: T[] = [];
+  let mejor: T | undefined;
+  let mejorScore = 0;
+  let empate = false;
+  for (const c of vivas) {
+    // Contradicción dura en día u hora → descartar (jamás la equivocada).
+    if (p.dias.size && c.sen.dias.size && !solapan(p.dias, c.sen.dias)) continue;
+    if (p.horas.size && c.sen.horas.size && !solapan(p.horas, c.sen.horas)) continue;
+    sobrevivientes.push(c);
+    let score = 0;
+    if (p.dias.size && solapan(p.dias, c.sen.dias)) score += 2;
+    if (p.meses.size && solapan(p.meses, c.sen.meses)) score += 1;
+    if (p.horas.size && solapan(p.horas, c.sen.horas)) score += 3;
+    if (p.alpha.length && p.alpha.some((w) => c.hayAlpha.includes(w))) score += 4;
+    if (score > mejorScore) {
+      mejorScore = score;
+      mejor = c;
+      empate = false;
+    } else if (score === mejorScore && score > 0) {
+      empate = true;
+    }
+  }
+  // Si al filtrar por contradicción quedó una sola, es esa.
+  if (sobrevivientes.length === 1) return { objetivo: sobrevivientes[0], ambiguo: false };
+  // Si no, gana la de mayor puntaje siempre que sea única.
+  if (mejor && mejorScore > 0 && !empate) return { objetivo: mejor, ambiguo: false };
+  return { ambiguo: true };
 }
 
 export function cancelarCitaTool(env: Env, getConversationId: () => string | null) {
@@ -253,17 +451,31 @@ export function cancelarCitaTool(env: Env, getConversationId: () => string | nul
       // Citas de ESTA conversación, recientes primero. Cancelar la de otro
       // cliente por adivinar sería peor que no cancelar.
       const rows = convId
-        ? await db.all<{ id: string; intent: string; metadata: string | null }>(
-            `SELECT id, intent, metadata FROM leads
+        ? await db.all<{ id: string; name: string | null; intent: string; metadata: string | null }>(
+            `SELECT id, name, intent, metadata FROM leads
              WHERE conversation_id = ? AND intent LIKE 'Cita ·%'
              ORDER BY created_at DESC LIMIT 10`,
             [convId],
           )
         : [];
-      const vivas = rows.filter((r) => {
-        const m = leadMetadata({ metadata: r.metadata });
-        return m.estado !== "Cancelada";
-      });
+      // Enriquecemos cada cita viva con señales (día/mes/hora) y un texto de
+      // búsqueda (empresa + nombre + servicio + intent) para el emparejado.
+      const vivas = rows
+        .filter((r) => leadMetadata({ metadata: r.metadata }).estado !== "Cancelada")
+        .map((r) => {
+          const m = leadMetadata({ metadata: r.metadata });
+          const empresa = m.empresa || "";
+          const nombre = r.name || "";
+          return {
+            id: r.id,
+            intent: r.intent,
+            metadata: r.metadata,
+            empresa,
+            nombre,
+            sen: senalesDe(`${r.intent} ${m.fecha || ""} ${m.hora || ""}`),
+            hayAlpha: normalizaCual(`${empresa} ${nombre} ${m.servicio || ""} ${r.intent}`),
+          };
+        });
 
       if (!vivas.length) {
         return {
@@ -273,19 +485,23 @@ export function cancelarCitaTool(env: Env, getConversationId: () => string | nul
         };
       }
 
-      // Varias vivas y sin pista de cuál → preguntar, no adivinar.
+      // Una sola viva → esa es. Varias → elige por señales (tolerante al formato);
+      // solo pregunta si de verdad es indistinguible, y UNA sola vez.
       let objetivo = vivas[0];
       if (vivas.length > 1) {
-        const pista = (cual ?? "").toLowerCase();
-        const match = pista ? vivas.filter((r) => r.intent.toLowerCase().includes(pista)) : [];
-        if (match.length === 1) {
-          objetivo = match[0];
+        const elegida = eligeCita(cual ?? "", vivas);
+        if (elegida.objetivo) {
+          objetivo = elegida.objetivo;
         } else {
           return {
             cancelada: false,
             error: "varias_citas" as const,
-            citas: vivas.map((r) => r.intent),
-            message: "El cliente tiene varias citas vivas. Pregúntale CUÁL quiere cancelar (muéstrale la lista) antes de volver a llamar esta tool. No adivines: cancelarle la cita equivocada es peor.",
+            citas: vivas.map((c) => {
+              const extra = [c.empresa, c.nombre].filter(Boolean).join(" · ");
+              return extra ? `${c.intent} — ${extra}` : c.intent;
+            }),
+            message:
+              "El cliente tiene varias citas vivas y no se pudo identificar con seguridad cuál. Muéstrale esta lista (que incluye empresa/nombre para distinguirlas) y pregúntale UNA sola vez cuál cancelar. En cuanto responda, vuelve a llamar esta tool pasando en `cual` ese dato (empresa, nombre, o fecha y hora). NUNCA preguntes más de una vez si el cliente ya indicó cuál.",
           };
         }
       }

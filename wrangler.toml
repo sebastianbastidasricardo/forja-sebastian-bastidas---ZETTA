@@ -74,12 +74,22 @@ BUSINESS_NAME = "Sebastián Bastidas"
 BOT_LANGUAGE = "es-MX"
 BOT_TIMEZONE = "America/Bogota"  # zona horaria para resolver fechas ("mañana", "el jueves 27").
 BOT_TIER = "pro"  # 'free' | 'pro'
-LLM_PROVIDER = "google"
-# Modelos de Gemini. Los "pro" tienen límite 0 en el nivel GRATIS de Gemini, así
-# que usamos flash (gratis, rápido y capaz) para ambos tiers. Si más adelante
-# activas facturación en Google AI, puedes poner un modelo pro en SMART.
+LLM_PROVIDER = "openai"  # cerebro en OpenAI (estable, de pago por créditos, sin topes de free tier). Gemini/Groq quedan de RESPALDO automático (failover).
+# ── OpenAI (cerebro ACTUAL): estable, key en secret OPENAI_API_KEY. gpt-4o-mini:
+# barato (~$0.15/$0.60 por millón), bueno en español, maneja tools y entiende imágenes.
+OPENAI_MODEL_FAST = "gpt-4o-mini"
+OPENAI_MODEL_SMART = "gpt-4o-mini"
+# Modelos de Gemini — RESPALDO (failover si OpenAI falla). Los "pro" tienen
+# límite 0 en el nivel GRATIS de Gemini, por eso flash-lite.
 GOOGLE_MODEL_FAST = "gemini-flash-lite-latest"
 GOOGLE_MODEL_SMART = "gemini-flash-lite-latest"
+# ── Groq (RESPALDO también): gratis, sin tarjeta. Texto = gpt-oss-120b
+# (120B, multilingüe, con herramientas); fotos = qwen3.8-27b (visión nativa). La
+# key va en el secret GROQ_API_KEY. El catálogo gratis de Groq cambia seguido: si
+# retiran un modelo, cambia el id aquí y redeploy (console.groq.com → Models).
+GROQ_MODEL_FAST = "openai/gpt-oss-120b"
+GROQ_MODEL_SMART = "openai/gpt-oss-120b"
+GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 # Cal.com (agenda de reuniones). Event type "Llamada de descubrimiento" (30 min).
 CALCOM_EVENT_TYPE_ID = "7680813"
 CALCOM_TIMEZONE = "America/Bogota"
@@ -108,6 +118,9 @@ BUFFER_SECONDS = "15"
 # Se llena solo: `forjabot pair` escribe aquí la URL real del worker tras el deploy;
 # y en runtime el bot cae a su propio origin si está vacío (sin edición manual).
 DASHBOARD_BASE_URL = "https://forja-starter-09ec20.sebastianbastidasricardo.workers.dev"
+
+# WhatsApp por YCloud (coexistencia). El número del bot en formato E.164 (no es secreto).
+YCLOUD_WA_FROM = "+573117628165"
 
 # Si TODAS las respuestas de tu bot fallan con 403 "Request not allowed" hacia
 # api.anthropic.com (típico cuando el proveedor del canal manda sus webhooks
@@ -164,7 +177,13 @@ DASHBOARD_BASE_URL = "https://forja-starter-09ec20.sebastianbastidasricardo.work
 command = "node scripts/forja-preflight.mjs"
 
 [triggers]
-crons = ["0 3 * * *"]  # daily 3am UTC: purge old messages
+# Frecuente (cada 15 min): Cazador de ventas (followup/run.ts), reengage, outreach
+# y watchdog — atrapan al lead DENTRO de su ventana (3-20h). SIN este cron solo
+# corrian en el tick diario (3am UTC) y se perdian la ventana (bug real: una venta
+# caliente por WhatsApp nunca se re-enganchaba). Los trabajos nocturnos
+# (purga, Analista, reportes) estan guardados en scheduled() para correr SOLO en
+# el tick "0 3 * * *", asi que este tick frecuente no los dispara de mas.
+crons = ["*/15 * * * *", "0 3 * * *"]  # cada 15 min (seguimientos) + diario 3am UTC (purga/analista)
 
 # DASHBOARD_PASSWORD  (secret) — HTTP Basic Auth password for the admin dashboard; username is always "admin".
 # Set it with: wrangler secret put DASHBOARD_PASSWORD

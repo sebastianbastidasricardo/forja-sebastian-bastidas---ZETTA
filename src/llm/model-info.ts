@@ -24,13 +24,14 @@ import { ratesFor } from "../pricing";
 import type { Tier } from "../upgrade/modelSelector";
 
 /** Proveedores reales que este bot puede correr (los que provider.ts soporta). */
-export const PROVIDERS: readonly LlmProvider[] = ["anthropic", "openai", "xai", "google"];
+export const PROVIDERS: readonly LlmProvider[] = ["anthropic", "openai", "xai", "google", "groq"];
 
 export const PROVIDER_LABELS: Record<LlmProvider, string> = {
   anthropic: "Claude (Anthropic)",
   openai: "GPT (OpenAI)",
   xai: "Grok (xAI)",
   google: "Gemini (Google)",
+  groq: "Groq (Llama/abiertos)",
 };
 
 export interface AvailableProvider {
@@ -58,6 +59,7 @@ export function providerOfKey(key: string): LlmProvider | null {
   const k = key.trim();
   if (/^sk-ant-/i.test(k)) return "anthropic";
   if (/^xai-/i.test(k)) return "xai";
+  if (/^gsk_/i.test(k)) return "groq";
   if (/^AIza/.test(k)) return "google";
   if (/^sk-/i.test(k)) return "openai";
   return null;

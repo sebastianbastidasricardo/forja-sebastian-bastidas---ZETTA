@@ -38,6 +38,11 @@ interface YCloudInboundMessage {
   id?: string;
   wamid?: string;
   from?: string;
+  // BSUID (Business-Scoped User ID): cuando el cliente escribe con su username de
+  // WhatsApp, Meta no comparte el teléfono y YCloud manda `fromUserId` (y a veces
+  // `fromParentUserId`) en lugar de `from`. Formato: "CO.1438874961780955".
+  fromUserId?: string;
+  fromParentUserId?: string;
   to?: string;
   type?: string;
   text?: { body?: string };
@@ -68,6 +73,22 @@ function normPhone(p: string | undefined | null): string {
   return (p ?? "").replace(/[^\d]/g, "");
 }
 
+/** Prefijo que marca un channelUserId que es un BSUID (y no un teléfono). */
+const BSUID_PREFIX = "bsuid:";
+
+/**
+ * A quién mandar el reply, según el channelUserId guardado:
+ *  - BSUID (prefijo "bsuid:") → { recipient: "<BSUID>" }. Se omite `to` a propósito:
+ *    si van los dos, YCloud usa `to` e ignora `recipient`.
+ *  - teléfono (solo dígitos)  → { to: "+<digits>" }.
+ */
+function ycloudRecipient(channelUserId: string): { to: string } | { recipient: string } {
+  if (channelUserId.startsWith(BSUID_PREFIX)) {
+    return { recipient: channelUserId.slice(BSUID_PREFIX.length) };
+  }
+  return { to: channelUserId.startsWith("+") ? channelUserId : `+${channelUserId}` };
+}
+
 async function hmacHex(secret: string, message: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -85,6 +106,15 @@ function timingSafeEqual(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+/** base64url (sin padding) de un string ASCII — para empacar el `link` de YCloud
+ *  dentro de la URL del proxy sin romper el query string. URLs son ASCII → btoa OK. */
+function b64urlEncode(s: string): string {
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function b64urlDecode(s: string): string {
+  return atob(s.replace(/-/g, "+").replace(/_/g, "/"));
 }
 
 /**
@@ -114,41 +144,88 @@ export async function verifyYCloudSignature(
   return timingSafeEqual(expected, s);
 }
 
-/** Construye la URL firmada del proxy para un media id (o null si no hay secret/base). */
-async function signedMediaUrl(mediaId: string, env: Env, origin: string): Promise<string | null> {
+/**
+ * Construye la URL firmada del proxy para un media ENTRANTE de YCloud.
+ *
+ * ⚠️ El `link` de YCloud NO se puede reconstruir desde el `id`: es una URL YA
+ * firmada por YCloud (`.../whatsapp/media/download/<id>?sig=…&payload=…`), donde
+ * `payload` codifica `inboundMessageId`, `mimeType` y `sha256` — todos
+ * obligatorios para que la descarga funcione. Por eso empacamos el `link`
+ * COMPLETO (base64url en `u`) dentro de la URL del proxy y firmamos ESE `u`
+ * (no solo el id) para que no se pueda manipular el destino. El proxy luego lo
+ * descarga con X-API-Key (ver serveYCloudMedia).
+ *
+ * Devuelve null si falta secret/base/link.
+ */
+async function signedMediaUrl(
+  link: string | undefined,
+  mediaId: string,
+  env: Env,
+  origin: string,
+): Promise<string | null> {
   const secret = env.YCLOUD_WEBHOOK_SECRET || env.YCLOUD_API_KEY || "";
   const base = (origin || env.DASHBOARD_BASE_URL || "").replace(/\/$/, "");
-  if (!secret || !base) return null;
+  if (!secret || !base || !link) return null;
   const exp = Date.now() + MEDIA_TTL_MS;
-  const sig = await hmacHex(secret, `${mediaId}.${exp}`);
-  return `${base}/webhooks/ycloud/media/${encodeURIComponent(mediaId)}?exp=${exp}&sig=${sig}`;
+  const u = b64urlEncode(link);
+  const sig = await hmacHex(secret, `${u}.${exp}`);
+  // El id va en el path solo para legibilidad/logs; la verdad del destino es `u`.
+  return `${base}/webhooks/ycloud/media/${encodeURIComponent(mediaId || "media")}?exp=${exp}&sig=${sig}&u=${u}`;
 }
 
 /**
- * Sirve el media entrante de YCloud: valida la firma HMAC + expiración, descarga el
- * archivo de YCloud (`/whatsapp/media/download/<id>` con X-API-Key) y devuelve los
- * bytes. Público pero firmado — el X-API-Key nunca sale del server. Lo usa la ruta
- * GET /webhooks/ycloud/media/:id (ver index.ts).
+ * Sirve el media entrante de YCloud: valida la firma HMAC + expiración, decodifica
+ * el `link` COMPLETO de YCloud (empacado en `u`) y lo descarga con X-API-Key,
+ * devolviendo los bytes. Público pero firmado — el X-API-Key nunca sale del
+ * server. Lo usa la ruta GET /webhooks/ycloud/media/:id (ver index.ts).
+ *
+ * ⚠️ Se descarga el `link` tal cual (con su `sig`+`payload` propios de YCloud),
+ * NO una URL reconstruida desde el id: esa reconstrucción fallaba (faltaban
+ * `sig`/`payload`) y por eso audio/imagen de WhatsApp no se entendían. Firmamos
+ * `u` (el destino), así que un tercero no puede cambiar a dónde apunta el proxy;
+ * aun así, guard SSRF: solo descargamos de api.ycloud.com/.../whatsapp/media/.
  */
 export async function serveYCloudMedia(
-  mediaId: string,
+  _mediaId: string,
   exp: string | null,
   sig: string | null,
+  u: string | null,
   env: Env,
 ): Promise<Response> {
   const secret = env.YCLOUD_WEBHOOK_SECRET || env.YCLOUD_API_KEY || "";
   const apiKey = env.YCLOUD_API_KEY;
   if (!secret || !apiKey) return new Response("not configured", { status: 404 });
   const expNum = Number(exp);
-  if (!exp || !sig || !Number.isFinite(expNum)) return new Response("bad request", { status: 400 });
+  if (!exp || !sig || !u || !Number.isFinite(expNum))
+    return new Response("bad request", { status: 400 });
   if (Date.now() > expNum) return new Response("expired", { status: 410 });
-  const expected = await hmacHex(secret, `${mediaId}.${exp}`);
+  const expected = await hmacHex(secret, `${u}.${exp}`);
   if (!timingSafeEqual(expected, sig)) return new Response("bad signature", { status: 403 });
 
-  const res = await fetch(`${YCLOUD_BASE}/whatsapp/media/download/${encodeURIComponent(mediaId)}`, {
-    headers: { "X-API-Key": apiKey },
-  });
-  if (!res.ok) return new Response("media download failed", { status: 502 });
+  let link: string;
+  try {
+    link = b64urlDecode(u);
+  } catch {
+    return new Response("bad request", { status: 400 });
+  }
+  // Guard SSRF: aunque `u` va firmado, solo seguimos links de media de YCloud.
+  let target: URL;
+  try {
+    target = new URL(link);
+  } catch {
+    return new Response("bad request", { status: 400 });
+  }
+  if (target.origin !== "https://api.ycloud.com" || !target.pathname.startsWith("/v2/whatsapp/media/")) {
+    return new Response("forbidden target", { status: 403 });
+  }
+
+  const res = await fetch(link, { headers: { "X-API-Key": apiKey } });
+  if (!res.ok) {
+    console.warn(
+      `[ycloud media] descarga falló http_${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+    );
+    return new Response("media download failed", { status: 502 });
+  }
   const contentType = res.headers.get("content-type") || "application/octet-stream";
   return new Response(res.body, { status: 200, headers: { "Content-Type": contentType } });
 }
@@ -178,8 +255,11 @@ export async function parseYCloudEvents(
   if (body.type && body.type !== "whatsapp.inbound_message.received") return [];
   const m = body.whatsappInboundMessage;
   if (!m) return [];
-  const from = normPhone(m.from);
-  if (!from) return [];
+  // Identificador estable del cliente: el teléfono si viene, si no el BSUID
+  // (fromUserId) con prefijo "bsuid:" — así el reply sabe mandarlo por `recipient`.
+  const phone = normPhone(m.from);
+  const channelUserId = phone || (m.fromUserId ? `${BSUID_PREFIX}${m.fromUserId}` : "");
+  if (!channelUserId) return [];
 
   let text: string | undefined;
   let audioUrl: string | undefined;
@@ -188,14 +268,14 @@ export async function parseYCloudEvents(
 
   if (m.type === "text") {
     text = m.text?.body || undefined;
-  } else if (m.type === "image" && m.image?.id) {
-    imageUrl = (await signedMediaUrl(m.image.id, env, origin)) ?? undefined;
+  } else if (m.type === "image" && m.image?.link) {
+    imageUrl = (await signedMediaUrl(m.image.link, m.image.id ?? "", env, origin)) ?? undefined;
     text = m.image.caption || undefined;
-  } else if (m.type === "audio" && m.audio?.id) {
-    audioUrl = (await signedMediaUrl(m.audio.id, env, origin)) ?? undefined;
-  } else if (m.type === "document" && m.document?.id) {
+  } else if (m.type === "audio" && m.audio?.link) {
+    audioUrl = (await signedMediaUrl(m.audio.link, m.audio.id ?? "", env, origin)) ?? undefined;
+  } else if (m.type === "document" && m.document?.link) {
     // Documento/PDF: el bot no lo lee, pero se archiva y escala a una persona.
-    fileUrl = (await signedMediaUrl(m.document.id, env, origin)) ?? undefined;
+    fileUrl = (await signedMediaUrl(m.document.link, m.document.id ?? "", env, origin)) ?? undefined;
     text = m.document.caption || undefined;
   } else {
     return []; // video/location/… no soportados aún
@@ -205,13 +285,13 @@ export async function parseYCloudEvents(
 
   console.log(
     "ycloud in:",
-    JSON.stringify({ from, type: m.type, hasText: !!text, hasAudio: !!audioUrl, hasImage: !!imageUrl, hasFile: !!fileUrl }),
+    JSON.stringify({ channelUserId, type: m.type, hasText: !!text, hasAudio: !!audioUrl, hasImage: !!imageUrl, hasFile: !!fileUrl }),
   );
 
   return [
     {
       channel: "ycloud",
-      channelUserId: from,
+      channelUserId,
       displayName: m.customerProfile?.name || undefined,
       text,
       audioUrl,
@@ -270,7 +350,7 @@ export const ycloudAdapter: ChannelAdapter = {
         headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
         body: JSON.stringify({
           from,
-          to: `+${reply.channelUserId}`,
+          ...ycloudRecipient(reply.channelUserId),
           type: "text",
           text: { body: reply.chunks[i] },
         }),
@@ -285,12 +365,12 @@ export const ycloudAdapter: ChannelAdapter = {
     for (const m of reply.media ?? []) {
       const payload =
         m.kind === "image"
-          ? { from, to: `+${reply.channelUserId}`, type: "image", image: { link: m.url, ...(m.caption ? { caption: m.caption } : {}) } }
+          ? { from, ...ycloudRecipient(reply.channelUserId), type: "image", image: { link: m.url, ...(m.caption ? { caption: m.caption } : {}) } }
           : m.kind === "video"
-            ? { from, to: `+${reply.channelUserId}`, type: "video", video: { link: m.url, ...(m.caption ? { caption: m.caption } : {}) } }
+            ? { from, ...ycloudRecipient(reply.channelUserId), type: "video", video: { link: m.url, ...(m.caption ? { caption: m.caption } : {}) } }
             : m.kind === "file"
-              ? { from, to: `+${reply.channelUserId}`, type: "document", document: { link: m.url, ...(m.filename ? { filename: m.filename } : {}), ...(m.caption ? { caption: m.caption } : {}) } }
-              : { from, to: `+${reply.channelUserId}`, type: "audio", audio: { link: m.url } };
+              ? { from, ...ycloudRecipient(reply.channelUserId), type: "document", document: { link: m.url, ...(m.filename ? { filename: m.filename } : {}), ...(m.caption ? { caption: m.caption } : {}) } }
+              : { from, ...ycloudRecipient(reply.channelUserId), type: "audio", audio: { link: m.url } };
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
@@ -324,7 +404,7 @@ export async function sendYCloudTemplate(
     headers: { "Content-Type": "application/json", "X-API-Key": apiKey },
     body: JSON.stringify({
       from,
-      to: to.startsWith("+") ? to : `+${to}`,
+      ...ycloudRecipient(to),
       type: "template",
       template: {
         name,

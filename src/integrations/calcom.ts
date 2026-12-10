@@ -197,6 +197,38 @@ export async function cancelBooking(
   }
 }
 
+/**
+ * Re-consulta una reserva por uid para traer el link de la videollamada cuando
+ * createBooking volvió SIN él: Cal Video / Google Meet a veces generan el link
+ * un instante DESPUÉS de crear la cita, así que el POST /bookings puede volver
+ * vacío y un GET posterior ya lo trae. Solo-lectura — nunca crea ni cambia nada.
+ */
+export async function getBooking(
+  env: Env,
+  uid: string,
+): Promise<{ ok: true; meetingUrl?: string } | { ok: false; reason: string }> {
+  if (!env.CALCOM_API_KEY) return { ok: false, reason: "not_configured" };
+  try {
+    const res = await fetch(`${CALCOM_API}/bookings/${encodeURIComponent(uid)}`, {
+      headers: {
+        Authorization: `Bearer ${env.CALCOM_API_KEY}`,
+        "cal-api-version": BOOKINGS_VERSION,
+      },
+    });
+    if (!res.ok) {
+      console.warn(`[calcom] getBooking http_${res.status} · uid=${uid}`);
+      return { ok: false, reason: `http_${res.status}` };
+    }
+    const body = (await res.json()) as { data?: { meetingUrl?: string; location?: string } };
+    const d = body.data;
+    const link =
+      d?.meetingUrl ?? (typeof d?.location === "string" && /^https?:\/\//.test(d.location) ? d.location : undefined);
+    return { ok: true, meetingUrl: link };
+  } catch (e: any) {
+    return { ok: false, reason: `transient:${String(e?.message ?? e)}` };
+  }
+}
+
 /** YYYY-MM-DD del día siguiente (para la ventana de slots). */
 function nextDay(date: string): string {
   const d = new Date(`${date}T00:00:00Z`);

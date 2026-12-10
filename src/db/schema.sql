@@ -170,14 +170,30 @@ CREATE TABLE IF NOT EXISTS improvement_suggestions (
 CREATE INDEX IF NOT EXISTS idx_sugg_status ON improvement_suggestions(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sugg_fp ON improvement_suggestions(kind, fingerprint);
 
--- Follow-up bot - one row per conversation that ever received a follow-up.
--- The PRIMARY KEY doubles as the send claim (INSERT OR IGNORE) so a
--- conversation can never get more than one follow-up, ever.
+-- Follow-up bot - one row per conversation. The PRIMARY KEY doubles as the send
+-- claim. Antes era un follow-up por conversacion de por vida. Ahora (Parte 1) se
+-- RE-CLAMA por EPISODIO: el claim es un UPSERT que solo reescribe sent_at cuando
+-- el cliente volvio a escribir despues del ultimo follow-up
+-- (followup_sends.sent_at menor que last_user_at). Ver src/followup/run.ts.
 CREATE TABLE IF NOT EXISTS followup_sends (
   conversation_id TEXT PRIMARY KEY,
   reason TEXT NOT NULL,
   sent_at INTEGER NOT NULL
 );
+
+-- Seguimientos AGENDADOS (Cazador, Parte 2): cuando el cliente pide que le
+-- escriban a una hora ("en 1 hora", "a las 8", "mañana"), la tool
+-- programarSeguimiento guarda aquí CUÁNDO escribirle (scheduled_at). El cron del
+-- Cazador dispara cuando scheduled_at <= ahora (sin esperar el default de 3h) y
+-- borra la fila. PRIMARY KEY = conversation_id → un seguimiento pendiente por
+-- conversación (una nueva petición reemplaza la anterior). Ver src/tools/scheduleFollowup.ts.
+CREATE TABLE IF NOT EXISTS followup_schedule (
+  conversation_id TEXT PRIMARY KEY,
+  scheduled_at INTEGER NOT NULL,
+  motivo TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_followup_schedule_at ON followup_schedule(scheduled_at);
 
 -- Alertas de riesgo (Vigilante con IA, Pro) - one row per conversation that
 -- ever triggered an owner alert. The PRIMARY KEY doubles as the send claim

@@ -13,7 +13,7 @@ import type { Tier } from "../upgrade/modelSelector";
  * provider maps a tier to a concrete model id (env-overridable). Embeddings and
  * voice transcription stay on Cloudflare Workers AI regardless of this setting.
  */
-export type LlmProvider = "anthropic" | "openai" | "xai" | "google";
+export type LlmProvider = "anthropic" | "openai" | "xai" | "google" | "groq";
 
 const ANTHROPIC_DEFAULTS: Record<Tier, string> = {
   fast: "claude-haiku-4-5-20251001",
@@ -33,6 +33,20 @@ const XAI_DEFAULTS: Record<Tier, string> = {
 const GOOGLE_DEFAULTS: Record<Tier, string> = {
   fast: "gemini-2.5-flash",
   smart: "gemini-2.5-pro",
+};
+
+// Groq = inferencia GRATIS (cuenta sin tarjeta) y rapidísima, con modelos
+// abiertos "bestia" (Llama 4, GPT-OSS, Kimi, etc.). Endpoint OpenAI-compatible,
+// así que reusa @ai-sdk/openai con baseURL — sin dependencia nueva. El catálogo
+// gratis de Groq cambia seguido: por eso el modelo es OVERRIDE por env
+// (GROQ_MODEL_FAST/SMART) — el default se confirma en console.groq.com.
+const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
+// gpt-oss-120b: el modelo abierto (120B) que Groq dejó en su tier GRATIS (nov
+// 2026, reemplazó a Llama 4 Maverick, ya retirado) — fuerte, rápido y con buen
+// soporte de herramientas. Override por env si Groq vuelve a mover su catálogo.
+const GROQ_DEFAULTS: Record<Tier, string> = {
+  fast: "openai/gpt-oss-120b",
+  smart: "openai/gpt-oss-120b",
 };
 
 /**
@@ -67,6 +81,11 @@ export const CURATED_MODELS: { id: string; nombre: string; desc: string; provide
   { id: "gemini-2.5-flash-lite", nombre: "Gemini 2.5 Flash-Lite", desc: "modeloDesc.masRapidoBarato", provider: "google" },
   { id: "gemini-2.5-flash", nombre: "Gemini 2.5 Flash", desc: "modeloDesc.equilibradoEconomico", provider: "google" },
   { id: "gemini-2.5-pro", nombre: "Gemini 2.5 Pro", desc: "modeloDesc.maxInteligencia", provider: "google" },
+  // Groq (gratis, sin tarjeta, rapidísimo). El catálogo gratis cambia seguido:
+  // confirma en console.groq.com cuál está libre + soporta Tool Use antes de usarlo.
+  { id: "meta-llama/llama-4-maverick-17b-128e-instruct", nombre: "Llama 4 Maverick (Groq)", desc: "modeloDesc.masCapaz", provider: "groq" },
+  { id: "openai/gpt-oss-120b", nombre: "GPT-OSS 120B (Groq)", desc: "modeloDesc.maxInteligencia", provider: "groq" },
+  { id: "moonshotai/kimi-k2-instruct", nombre: "Kimi K2 (Groq)", desc: "modeloDesc.masCapaz", provider: "groq" },
 ];
 
 /**
@@ -81,6 +100,7 @@ export function resolveProvider(env: Env): LlmProvider {
   // default (anthropic), dejando a Grok como mero fallback todo el tiempo.
   if (explicit === "xai") return "xai";
   if (explicit === "google") return "google";
+  if (explicit === "groq") return "groq";
   if (!env.ANTHROPIC_API_KEY && env.OPENAI_API_KEY) return "openai";
   return "anthropic";
 }
@@ -98,6 +118,11 @@ export function modelIdFor(env: Env, provider: LlmProvider, tier: Tier): string 
   if (provider === "google") {
     const smart = env.GOOGLE_MODEL_SMART?.trim() || GOOGLE_DEFAULTS.smart;
     const fast = env.GOOGLE_MODEL_FAST?.trim() || GOOGLE_DEFAULTS.fast;
+    return tier === "smart" ? smart : fast;
+  }
+  if (provider === "groq") {
+    const smart = env.GROQ_MODEL_SMART?.trim() || GROQ_DEFAULTS.smart;
+    const fast = env.GROQ_MODEL_FAST?.trim() || GROQ_DEFAULTS.fast;
     return tier === "smart" ? smart : fast;
   }
   const smart = env.ANTHROPIC_MODEL_SMART?.trim() || ANTHROPIC_DEFAULTS.smart;
@@ -119,6 +144,7 @@ export function envKeyFor(env: Env, provider: LlmProvider): string | undefined {
   if (provider === "openai") return env.OPENAI_API_KEY;
   if (provider === "xai") return env.XAI_API_KEY;
   if (provider === "google") return env.GOOGLE_API_KEY;
+  if (provider === "groq") return env.GROQ_API_KEY;
   return env.ANTHROPIC_API_KEY;
 }
 
@@ -127,7 +153,7 @@ export function envKeyFor(env: Env, provider: LlmProvider): string | undefined {
  *  no pueden analizar; se usa para mostrarles el empty-state correcto. */
 export function hasLlmKey(env: Env, byoKey?: string): boolean {
   if ((byoKey ?? "").trim() !== "") return true;
-  return Boolean(env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.XAI_API_KEY || env.GOOGLE_API_KEY);
+  return Boolean(env.ANTHROPIC_API_KEY || env.OPENAI_API_KEY || env.XAI_API_KEY || env.GOOGLE_API_KEY || env.GROQ_API_KEY);
 }
 
 /**
@@ -145,7 +171,8 @@ export function createModel(env: Env, tier: Tier, ov?: LlmOverrides): ResolvedMo
     ovProviderRaw === "anthropic" ||
     ovProviderRaw === "openai" ||
     ovProviderRaw === "xai" ||
-    ovProviderRaw === "google"
+    ovProviderRaw === "google" ||
+    ovProviderRaw === "groq"
       ? ovProviderRaw
       : null;
   // Modelo elegido sin proveedor explícito → dedúcelo del id.
@@ -166,11 +193,13 @@ export function createModel(env: Env, tier: Tier, ov?: LlmOverrides): ResolvedMo
       ? "anthropic"
       : /^xai-/i.test(ovKey)
         ? "xai"
-        : /^AIza/.test(ovKey)
-          ? "google"
-          : /^sk-/i.test(ovKey)
-            ? "openai"
-            : null;
+        : /^gsk_/i.test(ovKey)
+          ? "groq"
+          : /^AIza/.test(ovKey)
+            ? "google"
+            : /^sk-/i.test(ovKey)
+              ? "openai"
+              : null;
   }
   if (!provider) provider = resolveProvider(env);
 
@@ -198,6 +227,14 @@ export function createModel(env: Env, tier: Tier, ov?: LlmOverrides): ResolvedMo
   if (provider === "google") {
     const google = createGoogleGenerativeAI({ apiKey });
     return { provider, modelId, model: google(modelId), supportsPromptCache: false };
+  }
+
+  if (provider === "groq") {
+    // Groq habla el API de OpenAI (/chat/completions) → reusamos @ai-sdk/openai
+    // con el baseURL de Groq. `.chat()` fuerza chat-completions (Groq no tiene la
+    // Responses API de OpenAI). Sin caché de prompt (eso es solo de Anthropic).
+    const groq = createOpenAI({ apiKey, baseURL: GROQ_BASE_URL, name: "groq" });
+    return { provider, modelId, model: groq.chat(modelId), supportsPromptCache: false };
   }
 
   // ANTHROPIC_BASE_URL (opcional): ruta alterna hacia el API de Anthropic.
@@ -230,6 +267,10 @@ export function fallbackModel(
   tier: Tier,
   failedProvider: LlmProvider,
 ): ResolvedModel | null {
+  // Groq FUERA del respaldo a propósito: su free tier topa en 8k tok/min y el chat
+  // pesa más → como respaldo también fallaría. El único respaldo del chat es Gemini
+  // (google), que de principal nunca falló. Si Gemini también cae, la red
+  // anti-silencio manda un backstop cálido en vez de callarse.
   const order: LlmProvider[] = ["anthropic", "openai", "xai", "google"];
   for (const p of order) {
     if (p === failedProvider) continue;

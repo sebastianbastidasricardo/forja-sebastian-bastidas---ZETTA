@@ -722,6 +722,9 @@ export class SupportAgent extends Agent<Env, SupportAgentState> {
       if (guard) tier = guard.tier;
     }
 
+    // El cerebro actual (gpt-4o-mini) VE imágenes de forma nativa, así que NO se
+    // enruta la foto a ningún otro modelo de visión. Si el cerebro fallara, el
+    // ÚNICO respaldo (Gemini) también ve imágenes. Nada de Groq/qwen aquí.
     const { model, modelId, supportsPromptCache } = createModel(this.env, tier, cfg.llm);
 
     // Cache the (large, stable) system prompt with an ephemeral cache breakpoint.
@@ -863,6 +866,10 @@ export class SupportAgent extends Agent<Env, SupportAgentState> {
     // inventado — antes se bloqueaban listados válidos por no verlas.
     let turnToolResults: { tool: string; output: string }[] = [];
     let usedModelId = modelId;
+    // finishReason del último intento: "length" = el modelo se CORTÓ a medias
+    // (truncado). La red anti-silencio lo usa para NO enviar una respuesta
+    // incompleta (ej. el "¡Hola" pelado), aunque no esté vacía.
+    let lastFinishReason: string | undefined;
 
     // Corre el loop del LLM con un modelo dado; deja los resultados en las vars.
     const attempt = async (m: any, mId: string = modelId) => {
@@ -877,11 +884,14 @@ export class SupportAgent extends Agent<Env, SupportAgentState> {
         tools: enabledTools,
         stopWhen: ({ steps }) => steps.length >= 6,
         // Límite de tiempo por intento: si el proveedor (ej. Gemini gratis
-        // saturado) tarda demasiado, abortamos a los 14s en vez de colgarnos
-        // más de 30s — eso dispara el Durable Object a reiniciarse y el cliente
-        // se queda sin respuesta. Abortar deja que el failover/fallback mande
-        // un mensaje a tiempo.
-        abortSignal: AbortSignal.timeout(14000),
+        // saturado) tarda demasiado, abortamos en vez de colgarnos más de 30s —
+        // eso dispara el Durable Object a reiniciarse y el cliente se queda sin
+        // respuesta. Abortar deja que el failover/fallback mande un mensaje a
+        // tiempo. 18s (antes 14s): un turno con tool calls (p. ej. consultar
+        // disponibilidad en Cal.com) + redactar la respuesta necesita más aire;
+        // con 14s el abort cortaba el texto final y el cliente quedaba mudo. La
+        // red anti-silencio de abajo es el respaldo si aun así sale vacío.
+        abortSignal: AbortSignal.timeout(18000),
         ...(conTemp ? { temperature: cfg.temperature } : {}),
       });
       let text = "";
@@ -889,6 +899,7 @@ export class SupportAgent extends Agent<Env, SupportAgentState> {
         text += chunk;
       }
       assistantText = text;
+      lastFinishReason = await result.finishReason;
       const usage = await result.usage;
       inputTokens = usage?.inputTokens ?? 0;
       outputTokens = usage?.outputTokens ?? 0;
@@ -969,38 +980,53 @@ export class SupportAgent extends Agent<Env, SupportAgentState> {
         }
       }
 
-      // Último recurso para turnos con FOTO: si NINGÚN modelo pudo (p. ej. un
-      // modelo BYO sin visión rechaza el mensaje multimodal), Workers AI
-      // describe la imagen (sin llave extra) y se reintenta el primario con
-      // puro texto — el cliente recibe respuesta en vez del "no pude procesar".
-      if (!ok) {
-        const ultimo: any = aiMessages[aiMessages.length - 1];
-        const imgPart = Array.isArray(ultimo?.content)
-          ? ultimo.content.find((p: any) => p?.type === "image")
-          : null;
-        if (imgPart) {
-          try {
-            const { describeImage } = await import("./media/vision");
-            const desc = await describeImage(this.env, String(imgPart.image));
-            if (desc) {
-              const textPart = ultimo.content.find((p: any) => p?.type === "text");
-              aiMessages[aiMessages.length - 1] = {
-                role: "user",
-                content: `${textPart?.text ?? ""}\n[El cliente mandó una FOTO. Descripción de la imagen: ${desc}]`.trim(),
-              };
-              await attempt(model);
-              ok = true;
-              console.warn("[vision] turno con foto rescatado con la descripción de Workers AI (modelo sin visión)");
-            }
-          } catch (eImg: any) {
-            console.error("[vision] describe+reintento falló:", eImg);
-          }
-        }
-      }
-
+      // (Imágenes: solo gpt-4o-mini → Gemini. Sin respaldo de visión por Workers
+      // AI/llava — si ambos modelos caen, abajo sale el mensaje de respaldo cálido.)
       if (!ok) {
         assistantText = LLM_FAILURE_REPLY;
       }
+    }
+
+    // ── Red anti-silencio: JAMÁS enviar un mensaje vacío ─────────────────────
+    // Un intento puede COMPLETAR sin lanzar error pero con el texto vacío: el
+    // modelo hizo tool calls (p. ej. verDisponibilidad) y el abort por timeout
+    // cortó la redacción final, o el proveedor devolvió tool-calls sin texto.
+    // Antes eso se persistía y "enviaba" vacío → el cliente se quedaba sin
+    // respuesta (bug real: dio sus datos para agendar y el bot no contestó).
+    // Rescate: si hubo tool calls, forzamos UNA redacción SIN tools para que el
+    // modelo escriba algo útil con el contexto; si aun así sale vacío, un
+    // backstop cálido mantiene viva la conversación.
+    const respuestaVacia = !assistantText || !assistantText.trim();
+    const respuestaCortada = lastFinishReason === "length"; // el modelo se truncó a medias
+    if (respuestaVacia || respuestaCortada) {
+      // Re-redacción SIN tools: el modelo queda OBLIGADO a escribir una respuesta
+      // completa con el contexto del turno (incluidos los resultados de las tools).
+      let rescatado = "";
+      try {
+        const synth = streamText({
+          model,
+          system,
+          messages: aiMessages,
+          // SIN tools → el modelo está obligado a redactar texto.
+          stopWhen: ({ steps }) => steps.length >= 1,
+          abortSignal: AbortSignal.timeout(9000),
+        });
+        let t = "";
+        for await (const chunk of synth.textStream) t += chunk;
+        rescatado = t.trim();
+      } catch (eSynth: any) {
+        console.error("[SupportAgent.processBuffer] síntesis anti-silencio falló:", eSynth);
+      }
+      // Si la re-redacción sirvió, úsala. Si NO, backstop cálido — NUNCA enviar la
+      // respuesta cortada/vacía original (eso es lo que mandaba el "¡Hola" pelado).
+      if (rescatado) {
+        assistantText = rescatado;
+      } else {
+        assistantText = "¡Gracias! 🙌 ¿Qué día y hora le quedan mejor y le confirmo enseguida?";
+      }
+      console.warn(
+        `[SupportAgent.processBuffer] respuesta rescatada (anti-silencio): ${respuestaVacia ? "vacía" : "cortada"}`,
+      );
     }
 
     // ── Blindaje anti-invento (Pro): verificación pre-envío ──────────────────

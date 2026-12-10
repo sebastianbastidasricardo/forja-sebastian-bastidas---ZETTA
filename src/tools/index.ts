@@ -8,6 +8,7 @@ import { snoozeUserTool } from "./snoozeUser";
 import { pauseSuspectedBotTool } from "./pauseSuspectedBot";
 import { captureLeadTool } from "./captureLead";
 import { scheduleAppointmentTool } from "./scheduleAppointment";
+import { programarSeguimientoTool } from "./scheduleFollowup";
 import { catalogQueryTool } from "./catalogQuery";
 import { crearReservacionTool, tomarPedidoTool } from "./restaurante";
 import { calificarCompradorTool, registrarVisitaTool } from "./inmobiliaria";
@@ -71,6 +72,10 @@ export function buildTools(ctx: ToolContext) {
   // Pro tier additions
   if (isPro(ctx.env)) {
     tools.catalogQuery = catalogQueryTool(ctx.env);
+    // Cazador · Parte 2: el cliente pide que le escriban más tarde ("en 1 hora",
+    // "a las 8", "mañana") → agenda ese seguimiento. El cron del Cazador dispara
+    // a la hora pedida. Pro porque el Cazador es Pro (ver followup/run.ts).
+    tools.programarSeguimiento = programarSeguimientoTool(ctx.env, ctx.getConversationId);
     // Cobros por WhatsApp: solo si el miembro conectó su llave de Stripe.
     if (stripeConfigured(ctx.env)) {
       tools.sendPaymentLink = sendPaymentLinkTool(ctx.env, ctx.getConversationId);

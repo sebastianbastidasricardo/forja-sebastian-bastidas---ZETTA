@@ -71,12 +71,12 @@ describe("GET /api/maintenance — bloque model", () => {
       month_usd: 0,
     });
     const ids = body.model.available_providers.map((p: any) => p.id);
-    expect(ids).toEqual(["anthropic", "openai", "xai", "google"]);
+    expect(ids).toEqual(["anthropic", "openai", "xai", "google", "groq"]);
     // Con solo la llave de Anthropic en el env, solo ese proveedor queda ready.
     const readiness = Object.fromEntries(
       body.model.available_providers.map((p: any) => [p.id, p.ready]),
     );
-    expect(readiness).toEqual({ anthropic: true, openai: false, xai: false, google: false });
+    expect(readiness).toEqual({ anthropic: true, openai: false, xai: false, google: false, groq: false });
     // Nunca viaja el secret.
     expect(JSON.stringify(body)).not.toContain("sk-ant-x");
   });

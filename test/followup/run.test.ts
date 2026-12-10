@@ -49,7 +49,10 @@ let convs: ConversationsRepo;
 let msgs: MessagesRepo;
 let insights: InsightsRepo;
 
-const NOW = Date.now();
+// Hora fija DIURNA en Bogotá (18:00 UTC = 13:00 Bogotá) para que el pase de
+// ventana no dependa de la hora real de la máquina (el horario nocturno lo
+// filtra ahora el Cazador). Los tests de noche usan su propia hora.
+const NOW = Date.UTC(2026, 10, 20, 18, 0, 0);
 const IDLE_OK = NOW - MIN_IDLE_MS - 60 * 60 * 1000; // 4h atrás: dentro de la ventana
 
 /** Conversación con user→assistant terminada hace `userAt`. */
@@ -93,6 +96,7 @@ beforeEach(async () => {
     BUSINESS_NAME: "Horizontes IA",
     BOT_LANGUAGE: "es",
     BOT_TIER: "pro",
+    BOT_TIMEZONE: "America/Bogota",
     BUFFER_SECONDS: "8",
     MANYCHAT_API_KEY: "mc-test",
   } as unknown as Env;
@@ -185,6 +189,21 @@ describe("runFollowups — envío y garantías", () => {
     expect(prompt).toContain("venta o interés abierto");
   });
 
+  it("si el modelo responde SKIP (cliente declinó/charla cerrada), NO escribe y no reintenta", async () => {
+    generateTextMock.mockReset().mockResolvedValue({ text: "SKIP" });
+    const hot = await seed("declino");
+    await markHot(hot);
+
+    const r = await runFollowups(env, { now: NOW });
+    expect(r).toEqual({ sent: 0, skipped: 1, errors: 0 });
+    expect(sendReplyMock).not.toHaveBeenCalled();
+
+    // El claim quedó puesto → una segunda corrida no vuelve a evaluarlo (cero costo repetido).
+    const r2 = await runFollowups(env, { now: NOW });
+    expect(r2.sent).toBe(0);
+    expect(generateTextMock).toHaveBeenCalledTimes(1);
+  });
+
   it("NUNCA repite: la segunda corrida no le manda a nadie", async () => {
     const hot = await seed("h2");
     await markHot(hot);
@@ -192,6 +211,30 @@ describe("runFollowups — envío y garantías", () => {
     const r2 = await runFollowups(env, { now: NOW });
     expect(r2.sent).toBe(0);
     expect(sendReplyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("se RE-ACTIVA en un nuevo episodio: si el cliente vuelve a escribir días después, el Cazador puede tocar otra vez", async () => {
+    const conv = await seed("vuelve");
+    await markHot(conv);
+
+    // Primer episodio: le escribe y lo registra (sent_at = NOW).
+    const r1 = await runFollowups(env, { now: NOW });
+    expect(r1.sent).toBe(1);
+
+    // Mismo instante, sin actividad nueva → NO repite (mismo episodio).
+    expect((await runFollowups(env, { now: NOW })).sent).toBe(0);
+
+    // El cliente vuelve 2 días después con interés nuevo (y el bot le responde).
+    const later = NOW + 2 * 24 * 60 * 60 * 1000;
+    const newUserAt = later - MIN_IDLE_MS - 60 * 60 * 1000; // 4h antes de "later"
+    await msgs.append(conv, "user", "oye, ahora sí quiero avanzar", { createdAt: newUserAt });
+    await msgs.append(conv, "assistant", "¡genial! te cuento", { createdAt: newUserAt + 500 });
+    await convs.touchLastMessage(conv, newUserAt + 500);
+
+    // Nuevo episodio → el Cazador se re-activa y vuelve a tocar.
+    const r2 = await runFollowups(env, { now: later });
+    expect(r2.sent).toBe(1);
+    expect(sendReplyMock).toHaveBeenCalledTimes(2);
   });
 
   it("si el envío falla, el claim se queda (no reintenta a ese cliente)", async () => {
@@ -203,6 +246,71 @@ describe("runFollowups — envío y garantías", () => {
     expect(r.errors).toBe(1);
     const r2 = await runFollowups(env, { now: NOW });
     expect(r2.sent).toBe(0); // claimed — no double touch
+  });
+
+  it("PASE AGENDADO: dispara a la hora pedida aunque falten las 3h del default", async () => {
+    // Último mensaje hace 30 min → el default (3-20h) NO lo tomaría.
+    const conv = await seed("agenda", { userAt: NOW - 30 * 60 * 1000 });
+    // El cliente pidió que le escribieran "ya" (scheduled_at vencido).
+    await db.run(
+      "INSERT INTO followup_schedule (conversation_id, scheduled_at, motivo, created_at) VALUES (?, ?, ?, ?)",
+      [conv, NOW - 1000, "en 30 min", NOW - 30 * 60 * 1000],
+    );
+
+    const r = await runFollowups(env, { now: NOW });
+    expect(r.sent).toBe(1);
+    expect(sendReplyMock).toHaveBeenCalledTimes(1);
+
+    // La fila agendada se consume (se borra al procesarla).
+    const left = await db.first<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM followup_schedule WHERE conversation_id = ?",
+      [conv],
+    );
+    expect(left?.n).toBe(0);
+  });
+
+  it("el default por VENTANA NO se adelanta si hay un agendado pendiente a futuro", async () => {
+    const conv = await seed("espera");
+    await markHot(conv); // sería candidato del default (venta caliente, 4h idle)
+    // …pero tiene un seguimiento agendado para dentro de 5h.
+    await db.run(
+      "INSERT INTO followup_schedule (conversation_id, scheduled_at, motivo, created_at) VALUES (?, ?, ?, ?)",
+      [conv, NOW + 5 * 60 * 60 * 1000, "a las 8", NOW],
+    );
+
+    const r = await runFollowups(env, { now: NOW });
+    expect(r.sent).toBe(0); // no se adelanta: espera la hora agendada
+    expect(sendReplyMock).not.toHaveBeenCalled();
+  });
+
+  it("HORARIO: de madrugada NO escribe automáticamente (espera a la mañana, sin reclamar)", async () => {
+    const madrugada = Date.UTC(2026, 10, 21, 8, 0, 0); // 03:00 en Bogotá (UTC-5)
+    const conv = await seed("noche", { userAt: madrugada - 4 * 60 * 60 * 1000 }); // 4h antes → en ventana
+    await markHot(conv);
+
+    const r = await runFollowups(env, { now: madrugada });
+    expect(r.sent).toBe(0);
+    expect(sendReplyMock).not.toHaveBeenCalled();
+
+    // NO lo reclamó → sigue elegible para el primer tick diurno.
+    const claimed = await db.first<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM followup_sends WHERE conversation_id = ?",
+      [conv],
+    );
+    expect(claimed?.n).toBe(0);
+  });
+
+  it("HORARIO: un AGENDADO sí dispara de madrugada (el cliente autorizó esa hora)", async () => {
+    const madrugada = Date.UTC(2026, 10, 21, 8, 0, 0); // 03:00 en Bogotá
+    const conv = await seed("autoriza", { userAt: madrugada - 60 * 60 * 1000 });
+    await db.run(
+      "INSERT INTO followup_schedule (conversation_id, scheduled_at, motivo, created_at) VALUES (?, ?, ?, ?)",
+      [conv, madrugada - 1000, "escríbeme en una hora", madrugada - 60 * 60 * 1000],
+    );
+
+    const r = await runFollowups(env, { now: madrugada });
+    expect(r.sent).toBe(1); // honra la hora pedida aunque sea de madrugada
+    expect(sendReplyMock).toHaveBeenCalledTimes(1);
   });
 
   it("respeta el cap diario", async () => {

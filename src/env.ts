@@ -70,10 +70,10 @@ export interface Env {
   // ("minegocio.com, www.minegocio.com"). Sin esta var el canal no existe.
   // El widget solo responde a peticiones que vengan de esos dominios.
   WEB_SITES?: string;
-  // LLM provider for the chat brain: "anthropic" (default) | "openai" | "xai" | "google".
+  // LLM provider for the chat brain: "anthropic" (default) | "openai" | "xai" | "google" | "groq".
   // If unset and only OPENAI_API_KEY is present, auto-selects "openai".
   // (Voice transcription + embeddings always run on Cloudflare Workers AI.)
-  LLM_PROVIDER?: "anthropic" | "openai" | "xai" | "google";
+  LLM_PROVIDER?: "anthropic" | "openai" | "xai" | "google" | "groq";
   // Optional per-tier model id overrides (fast = cheap default, smart = upgrade).
   ANTHROPIC_MODEL_FAST?: string;
   ANTHROPIC_MODEL_SMART?: string;
@@ -94,6 +94,15 @@ export interface Env {
   OPENAI_MODEL_SMART?: string;
   GOOGLE_MODEL_FAST?: string;
   GOOGLE_MODEL_SMART?: string;
+  // Groq (LLM_PROVIDER="groq"): modelos gratis/rápidos. El catálogo gratis de
+  // Groq cambia seguido — confirma el id en console.groq.com. Ver src/llm/provider.ts.
+  GROQ_MODEL_FAST?: string;
+  GROQ_MODEL_SMART?: string;
+  // Modelo de VISIÓN de Groq (Qwen u otro con "vision" en console.groq.com): si
+  // el cerebro es Groq (gpt-oss, solo texto) y llega una FOTO, el turno usa ESTE
+  // modelo para verla nativo (gratis, 1 sola llamada). Sin esta var, la foto cae
+  // a la alternativa de siempre (Workers AI la describe / Gemini). Ver src/agent.ts.
+  GROQ_VISION_MODEL?: string;
   BUFFER_SECONDS: string;
   DASHBOARD_BASE_URL: string;
 
@@ -168,6 +177,7 @@ export interface Env {
   SUPADATA_API_KEY?: string;        // transcripción de reels (Supadata) — para el agente-dueño (F3)
   XAI_API_KEY?: string;
   GOOGLE_API_KEY?: string;          // Gemini (BYO-LLM) — ver LLM_PROVIDER="google"
+  GROQ_API_KEY?: string;            // Groq (gratis, sin tarjeta) — ver LLM_PROVIDER="groq". Key gsk_…
 
   // ── Modo evento/masterclass (opt-in; enciende tools extra del bot) ────────
   EVENT_NAME?: string;              // "Crear y Dominar Agentes IA con Claude Code"
